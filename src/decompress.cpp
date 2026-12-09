@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <new>
 #include <mutex>
@@ -103,13 +104,15 @@ public:
         store_u32(m_footer.data(), crc);
         store_u32(m_footer.data() + 4, static_cast<uint32_t>(uncompressedSize & 0xFFFFFFFFULL));
 #if defined(_WIN32)
-        m_fd = _wopen(m_path.wstring().c_str(), _O_RDONLY | _O_BINARY);
+        const int fd = _wopen(m_path.wstring().c_str(), _O_RDONLY | _O_BINARY);
 #else
-        m_fd = ::open(m_path.c_str(), O_RDONLY);
+        const int fd = ::open(m_path.c_str(), O_RDONLY);
 #endif
-        if (m_fd < 0) {
+        if (fd < 0) {
             throw std::runtime_error("cannot open archive for decompression: " + m_path.string());
         }
+        m_file = std::make_shared<SharedFile>();
+        m_file->fd = fd;
     }
 
     ~GzipWrapperReader() override
@@ -120,22 +123,23 @@ public:
     [[nodiscard]] rapidgzip::UniqueFileReader
     cloneRaw() const override
     {
-        return std::make_unique<GzipWrapperReader>(
+#if defined(_WIN32)
+        // Windows uses a seek+read pair, so each clone needs its own handle.
+        return std::unique_ptr<GzipWrapperReader>(new GzipWrapperReader(
             m_path, m_dataOffset, m_dataSize,
-            load_u32(m_footer.data()), load_u32(m_footer.data() + 4));
+            load_u32(m_footer.data()), load_u32(m_footer.data() + 4)));
+#else
+        // Share the underlying descriptor: pread-style reads are independent,
+        // and this avoids one descriptor per decoder worker.
+        return std::unique_ptr<GzipWrapperReader>(new GzipWrapperReader(
+            m_path, m_dataOffset, m_dataSize, m_header, m_footer, m_file));
+#endif
     }
 
     void
     close() override
     {
-        if (m_fd >= 0) {
-#if defined(_WIN32)
-            _close(m_fd);
-#else
-            ::close(m_fd);
-#endif
-            m_fd = -1;
-        }
+        m_file.reset();
         m_closed = true;
     }
 
@@ -160,7 +164,7 @@ public:
     [[nodiscard]] int
     fileno() const override
     {
-        return m_fd;
+        return m_file ? m_file->fd : -1;
     }
 
     [[nodiscard]] bool
@@ -238,26 +242,62 @@ public:
     }
 
 private:
+    struct SharedFile
+    {
+        int fd{ -1 };
+#if defined(_WIN32)
+        mutable std::mutex mutex;
+#endif
+        ~SharedFile()
+        {
+            if (fd >= 0) {
+#if defined(_WIN32)
+                _close(fd);
+#else
+                ::close(fd);
+#endif
+            }
+        }
+    };
+
+    GzipWrapperReader(fs::path path,
+                      uint64_t dataOffset,
+                      uint64_t dataSize,
+                      std::vector<uint8_t> header,
+                      std::vector<uint8_t> footer,
+                      std::shared_ptr<SharedFile> file) :
+        m_path(std::move(path)),
+        m_dataOffset(dataOffset),
+        m_dataSize(dataSize),
+        m_header(std::move(header)),
+        m_footer(std::move(footer)),
+        m_file(std::move(file))
+    {
+    }
+
     void
     read_data(uint64_t offset, char* buffer, size_t size) const
     {
         auto* p = static_cast<uint8_t*>(static_cast<void*>(buffer));
         uint64_t position = m_dataOffset + offset;
+        if (!m_file || m_file->fd < 0) {
+            throw std::runtime_error("cannot read archive");
+        }
 #if defined(_WIN32)
-        std::lock_guard<std::mutex> lock(m_readMutex);
+        std::lock_guard<std::mutex> lock(m_file->mutex);
 #endif
         while (size > 0) {
 #if defined(_WIN32)
-            if (_lseeki64(m_fd, static_cast<__int64>(position), SEEK_SET) < 0) {
+            if (_lseeki64(m_file->fd, static_cast<__int64>(position), SEEK_SET) < 0) {
                 throw std::runtime_error("cannot seek archive");
             }
-            const int n = _read(m_fd, p, static_cast<unsigned>(std::min<size_t>(size, 1U << 20)));
+            const int n = _read(m_file->fd, p, static_cast<unsigned>(std::min<size_t>(size, 1U << 20)));
             if (n <= 0) {
                 throw std::runtime_error("cannot read archive");
             }
             const size_t count = static_cast<size_t>(n);
 #else
-            const ssize_t n = ::pread(m_fd, p, size, static_cast<off_t>(position));
+            const ssize_t n = ::pread(m_file->fd, p, size, static_cast<off_t>(position));
             if (n <= 0) {
                 throw std::runtime_error("cannot read archive");
             }
@@ -275,11 +315,8 @@ private:
     std::vector<uint8_t> m_header;
     std::vector<uint8_t> m_footer;
     uint64_t m_position{ 0 };
-    int m_fd{ -1 };
+    std::shared_ptr<SharedFile> m_file;
     bool m_closed{ false };
-#if defined(_WIN32)
-    mutable std::mutex m_readMutex;
-#endif
 };
 
 
@@ -339,8 +376,23 @@ public:
         m_slots(window),
         m_workers(threads)
     {
-        for (size_t i = 0; i < threads; ++i) {
-            m_workers[i] = std::thread([this] { worker_loop(); });
+        try {
+            for (size_t i = 0; i < threads; ++i) {
+                m_workers[i] = std::thread([this] { worker_loop(); });
+            }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stop = true;
+            }
+            m_work.notify_all();
+            m_done.notify_all();
+            for (auto& worker : m_workers) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+            throw;
         }
     }
 
@@ -360,13 +412,14 @@ public:
     }
 
     void submit(size_t index,
-                ChunkBytes input,
+                ChunkBytes& input,
                 size_t outputSize)
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             auto& slot = m_slots[index % m_window];
-            slot.input = std::move(input);
+            // Swap instead of move so the caller keeps a reusable buffer.
+            slot.input.swap(input);
             slot.output.resize(outputSize);
             slot.done = false;
             slot.failed = false;
@@ -431,7 +484,7 @@ private:
                 slot.failed = (status != LIBDEFLATE_SUCCESS)
                     || (actualOut != slot.output.size());
                 slot.done = true;
-                m_done.notify_all();
+                m_done.notify_one();
             }
         }
         if (decompressor != nullptr) {
@@ -460,13 +513,22 @@ decompress_independent(const DeflateStream& stream,
                        bool testOnly,
                        size_t threads)
 {
+    constexpr uint64_t MAX_CHUNK_SIZE = 1ULL << 30;
+    constexpr size_t MAX_CHUNKS = 1U << 20;
+
     if (!stream.independent || stream.chunkSize < 16384
-        || stream.chunkOffsets.empty()) {
+        || stream.chunkSize > MAX_CHUNK_SIZE
+        || stream.chunkOffsets.empty()
+        || stream.chunkOffsets.size() > MAX_CHUNKS) {
         return false;
     }
-    const size_t chunks = static_cast<size_t>(stream.chunkOffsets.size()) + 1;
-    const size_t expectedChunks = static_cast<size_t>(
-        (stream.uncompressedSize + stream.chunkSize - 1) / stream.chunkSize);
+    const size_t chunks = stream.chunkOffsets.size() + 1;
+    const uint64_t expectedChunks64 = stream.uncompressedSize / stream.chunkSize
+        + ((stream.uncompressedSize % stream.chunkSize) != 0 ? 1 : 0);
+    if (expectedChunks64 > std::numeric_limits<size_t>::max()) {
+        return false;
+    }
+    const size_t expectedChunks = static_cast<size_t>(expectedChunks64);
     if (chunks != expectedChunks) {
         return false;
     }
@@ -489,12 +551,18 @@ decompress_independent(const DeflateStream& stream,
     size_t submitIndex = 0;
     size_t writeIndex = 0;
 
+    // Keep buffers alive across chunks so the steady state does not allocate
+    // per chunk.  The initial reservation is capped so a large -b value does
+    // not over-allocate; capacity is retained once the first chunk grows it.
+    buffer.reserve(std::min<size_t>(static_cast<size_t>(stream.chunkSize) + 2,
+                                   8U << 20));
+    ChunkBytes decoded;
+
     auto drainOne = [&](bool waitAll) {
         while (writeIndex < submitIndex) {
             if (!waitAll && (submitIndex - writeIndex) < window) {
                 break;
             }
-            ChunkBytes decoded;
             const bool ok = inflater.wait(writeIndex, decoded);
             const uint64_t offset = static_cast<uint64_t>(writeIndex) * stream.chunkSize;
             const size_t expected = static_cast<size_t>(std::min<uint64_t>(
@@ -514,19 +582,24 @@ decompress_independent(const DeflateStream& stream,
 
     try {
         for (size_t i = 0; i < chunks; ++i) {
-            const size_t begin = i == 0 ? 0 : static_cast<size_t>(stream.chunkOffsets[i - 1]);
-            const size_t end = i + 1 < chunks
-                ? static_cast<size_t>(stream.chunkOffsets[i])
-                : static_cast<size_t>(stream.compressedSize);
+            const uint64_t begin = i == 0 ? 0 : stream.chunkOffsets[i - 1];
+            const uint64_t end = i + 1 < chunks
+                ? stream.chunkOffsets[i]
+                : stream.compressedSize;
             if (end <= begin || end > stream.compressedSize) {
                 failed = true;
                 break;
             }
-            buffer.resize(end - begin + (i + 1 < chunks ? 2 : 0));
-            read_exact(archive, buffer.data(), end - begin);
+            const uint64_t span = end - begin;
+            if (span > MAX_CHUNK_SIZE + (MAX_CHUNK_SIZE / 8) + 65536) {
+                failed = true;
+                break;
+            }
+            buffer.resize(static_cast<size_t>(span) + (i + 1 < chunks ? 2 : 0));
+            read_exact(archive, buffer.data(), static_cast<size_t>(span));
             if (i + 1 < chunks) {
-                buffer[end - begin] = 0x03;
-                buffer[end - begin + 1] = 0x00;
+                buffer[static_cast<size_t>(span)] = 0x03;
+                buffer[static_cast<size_t>(span) + 1] = 0x00;
             }
             const uint64_t offset = static_cast<uint64_t>(i) * stream.chunkSize;
             const size_t expected = static_cast<size_t>(std::min<uint64_t>(
@@ -599,11 +672,14 @@ decompress_zlib(FILE* archive, const DeflateStream& stream, FILE* output, bool t
                     throw std::runtime_error("invalid DEFLATE data: " + stream.name);
                 }
                 const size_t produced = out.size() - zs.avail_out;
+                total += produced;
+                if (total > stream.uncompressedSize) {
+                    throw std::runtime_error("entry exceeds declared size: " + stream.name);
+                }
                 if (!testOnly && produced > 0) {
                     write_all(output, out.data(), produced);
                 }
                 crc = crc32_update(crc, out.data(), produced);
-                total += produced;
                 if (result == Z_STREAM_END) {
                     streamEnd = true;
                     break;
@@ -619,11 +695,14 @@ decompress_zlib(FILE* archive, const DeflateStream& stream, FILE* output, bool t
                 break;
             }
             const size_t produced = out.size() - zs.avail_out;
+            total += produced;
+            if (total > stream.uncompressedSize) {
+                throw std::runtime_error("entry exceeds declared size: " + stream.name);
+            }
             if (!testOnly && produced > 0) {
                 write_all(output, out.data(), produced);
             }
             crc = crc32_update(crc, out.data(), produced);
-            total += produced;
             if (result == Z_STREAM_END) {
                 streamEnd = true;
             } else if (produced == 0) {
@@ -677,6 +756,9 @@ decompress_rapidgzip(const DeflateStream& stream,
             crc = crc32_update(crc, buffer, bufferSize);
         }
         total += size;
+        if (total > stream.uncompressedSize) {
+            throw std::runtime_error("entry exceeds declared size: " + stream.name);
+        }
     };
     gzip.read(callback);
 

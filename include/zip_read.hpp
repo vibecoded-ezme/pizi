@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "common.hpp"
@@ -58,6 +60,15 @@ public:
     static bool matches(const ZipEntry& entry, const std::vector<std::string>& filters);
 
 private:
+    // Shared extraction state: canonical destination and a cache of directories
+    // that were already created, so sibling entries do not repeat syscalls.
+    struct ExtractCache
+    {
+        fs::path root;
+        std::mutex dirMutex;
+        std::unordered_set<std::string> createdDirs;
+    };
+
     struct Parsed
     {
         std::vector<ZipEntry> entries;
@@ -71,13 +82,16 @@ private:
     void parse_local_header(FILE* file, ZipEntry& entry);
 
     void extract_one(const ZipEntry& entry,
+                     FILE* archive,
                      const fs::path& destination,
                      const ReadOptions& options,
-                     bool testOnly);
+                     bool testOnly,
+                     ExtractCache& cache);
 
     fs::path m_path;
     std::vector<ZipEntry> m_entries;
     uint64_t m_baseOffset{ 0 };
+    uint64_t m_fileSize{ 0 };
 };
 
 std::string sanitize_entry_name(const std::string& name, bool& isDirectory);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pizi VERSION 0.1.0 LANGUAGES C CXX)
+project(pizi VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -176,6 +176,10 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(pizi PRIVATE m)
 endif()
 target_compile_definitions(pizi PRIVATE PIZI_VERSION="${PROJECT_VERSION}")
+
+if(NOT WIN32)
+  target_compile_definitions(pizi PRIVATE _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE)
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(pizi PRIVATE -Wall -Wextra -Wpedantic -fstack-protector-strong -Wformat -Wformat-security)

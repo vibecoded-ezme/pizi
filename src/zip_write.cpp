@@ -33,6 +33,19 @@ filename_utf8(const fs::path& path)
     return path_to_utf8(path.filename());
 }
 
+// Single decision rule for automatic method selection, shared by the
+// precompressed (small-file) and streamed (large-file) paths: in auto mode a
+// stored entry is used whenever compression does not make the data smaller.
+bool
+store_in_auto_mode(const WriteOptions& options,
+                   uint64_t compressedSize,
+                   uint64_t uncompressedSize)
+{
+    return options.method == Method::Auto
+        && options.level > 0
+        && compressedSize >= uncompressedSize;
+}
+
 }  // namespace
 
 ZipWriter::ZipWriter(const fs::path& path, const WriteOptions& options) :
@@ -65,8 +78,17 @@ ZipWriter::ZipWriter(const fs::path& path, const WriteOptions& options) :
         }
     }
 
-    m_temp = make_temp_path(m_target);
-    m_file = open_file(m_temp, "wb");
+    m_file = open_temp_file(m_target, m_temp);
+
+    std::error_code canonicalError;
+    m_targetCanonical = fs::weakly_canonical(m_target, canonicalError);
+    if (canonicalError) {
+        m_targetCanonical.clear();
+    }
+    m_tempCanonical = fs::weakly_canonical(m_temp, canonicalError);
+    if (canonicalError) {
+        m_tempCanonical.clear();
+    }
 }
 
 ZipWriter::~ZipWriter()
@@ -88,12 +110,10 @@ ZipWriter::is_own_output(const fs::path& path) const
     if (error) {
         return false;
     }
-    const auto b = fs::weakly_canonical(m_target, error);
-    if (!error && a == b) {
+    if (!m_targetCanonical.empty() && a == m_targetCanonical) {
         return true;
     }
-    const auto c = fs::weakly_canonical(m_temp, error);
-    return !error && a == c;
+    return !m_tempCanonical.empty() && a == m_tempCanonical;
 }
 
 void
@@ -205,59 +225,75 @@ ZipWriter::add_paths(const std::vector<fs::path>& paths)
         const size_t jobs = std::min(small.size(), m_options.threads);
         const size_t perJob = std::max<size_t>(1, m_options.threads / jobs);
         std::atomic<size_t> next{ 0 };
+        std::atomic<bool> aborted{ false };
         std::mutex errorMutex;
         std::exception_ptr error;
         std::vector<std::thread> workers;
         workers.reserve(jobs);
-        for (size_t worker = 0; worker < jobs; ++worker) {
-            workers.emplace_back([&] {
-                for (;;) {
-                    const size_t position = next.fetch_add(1);
-                    if (position >= small.size()) {
-                        return;
-                    }
-                    const size_t index = small[position];
-                    Precompressed result;
-                    FILE* input = nullptr;
-                    FILE* output = nullptr;
-                    try {
-                        result.temp = make_temp_path(m_target);
-                        input = open_file(entries[index].path, "rb");
-                        output = open_file(result.temp, "wb");
-                        const CompressResult compressed = compress_deflate(
-                            input, entries[index].info.size, output, m_options.level,
-                            perJob, m_options.chunkSize);
-                        std::fclose(input);
-                        input = nullptr;
-                        if (std::fflush(output) != 0 || std::fclose(output) != 0) {
-                            output = nullptr;
-                            throw std::runtime_error("failed to write temporary compressed data");
+        try {
+            for (size_t worker = 0; worker < jobs; ++worker) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        const size_t position = next.fetch_add(1);
+                        if (position >= small.size() || aborted.load()) {
+                            return;
                         }
-                        output = nullptr;
-                        result.compressedSize = compressed.compressedSize;
-                        result.uncompressedSize = compressed.uncompressedSize;
-                        result.crc = compressed.crc;
-                        result.chunkOffsets = compressed.chunkOffsets;
-                        result.ready = true;
-                        precompressed[index] = std::move(result);
-                    } catch (...) {
-                        if (input != nullptr) {
+                        const size_t index = small[position];
+                        Precompressed result;
+                        FILE* input = nullptr;
+                        FILE* output = nullptr;
+                        try {
+                            input = open_file(entries[index].path, "rb");
+                            output = open_temp_file(m_target, result.temp);
+                            const CompressResult compressed = compress_deflate(
+                                input, entries[index].info.size, output, m_options.level,
+                                perJob, m_options.chunkSize);
                             std::fclose(input);
+                            input = nullptr;
+                            if (std::fflush(output) != 0 || std::fclose(output) != 0) {
+                                output = nullptr;
+                                throw std::runtime_error("failed to write temporary compressed data");
+                            }
+                            output = nullptr;
+                            result.compressedSize = compressed.compressedSize;
+                            result.uncompressedSize = compressed.uncompressedSize;
+                            result.crc = compressed.crc;
+                            result.chunkOffsets = compressed.chunkOffsets;
+                            result.ready = true;
+                            precompressed[index] = std::move(result);
+                        } catch (...) {
+                            if (input != nullptr) {
+                                std::fclose(input);
+                            }
+                            if (output != nullptr) {
+                                std::fclose(output);
+                            }
+                            if (!result.temp.empty()) {
+                                remove_quiet(result.temp);
+                            }
+                            std::lock_guard<std::mutex> lock(errorMutex);
+                            if (error == nullptr) {
+                                error = std::current_exception();
+                            }
+                            aborted.store(true);
+                            return;
                         }
-                        if (output != nullptr) {
-                            std::fclose(output);
-                        }
-                        if (!result.temp.empty()) {
-                            remove_quiet(result.temp);
-                        }
-                        std::lock_guard<std::mutex> lock(errorMutex);
-                        if (error == nullptr) {
-                            error = std::current_exception();
-                        }
-                        return;
                     }
+                });
+            }
+        } catch (...) {
+            aborted.store(true);
+            for (auto& worker : workers) {
+                if (worker.joinable()) {
+                    worker.join();
                 }
-            });
+            }
+            for (auto& item : precompressed) {
+                if (!item.temp.empty()) {
+                    remove_quiet(item.temp);
+                }
+            }
+            throw;
         }
         for (auto& worker : workers) {
             worker.join();
@@ -311,8 +347,8 @@ ZipWriter::write_precompressed(const PendingEntry& pending, const Precompressed&
     entry.name = pending.name;
     entry.mtime = pending.info.mtime;
     entry.crc = data.crc;
-    const bool store = (m_options.method == Method::Auto)
-        && (data.compressedSize >= data.uncompressedSize);
+    const bool store = store_in_auto_mode(m_options, data.compressedSize,
+                                          data.uncompressedSize);
     entry.method = store ? 0 : 8;
     entry.flags = FLAG_UTF8;
     entry.compressedSize = store ? data.uncompressedSize : data.compressedSize;
@@ -545,6 +581,7 @@ ZipWriter::add_file(const fs::path& path, const std::string& name, const FileInf
             entry.compressedSize = total;
             entry.uncompressedSize = total;
         } else {
+            const uint64_t payloadOffset = m_offset;
             const CompressResult result = compress_deflate(
                 input, info.size, m_file, m_options.level, m_options.threads,
                 m_options.chunkSize);
@@ -554,8 +591,59 @@ ZipWriter::add_file(const fs::path& path, const std::string& name, const FileInf
             entry.independent = true;
             entry.chunkOffsets = result.chunkOffsets;
             m_offset += result.compressedSize;
-            if (((result.uncompressedSize >= ZIP64_THRESHOLD)
-                 || (result.compressedSize >= 0xFFFFFFFFULL)) && !entry.zip64) {
+
+            if (store_in_auto_mode(m_options, result.compressedSize,
+                                   result.uncompressedSize)) {
+                // Auto mode: compression did not shrink the data.  Rewrite the
+                // entry as stored so the streamed and precompressed paths make
+                // exactly the same decision.
+                if (file_seek(input, 0) != 0) {
+                    throw std::runtime_error("cannot rewind input: " + path.string());
+                }
+                if (file_seek(m_file, payloadOffset) != 0) {
+                    throw std::runtime_error("cannot seek output: " + path.string());
+                }
+                std::vector<uint8_t> buffer(1U << 20);
+                uint32_t crc = 0;
+                uint64_t total = 0;
+                for (;;) {
+                    const size_t n = std::fread(buffer.data(), 1, buffer.size(), input);
+                    if (n == 0) {
+                        if (std::ferror(input)) {
+                            throw std::runtime_error("read error: " + path.string());
+                        }
+                        break;
+                    }
+                    crc = crc32_update(crc, buffer.data(), n);
+                    total += n;
+                    write_all(m_file, buffer.data(), n);
+                }
+                if ((total != result.uncompressedSize) || (crc != result.crc)) {
+                    throw std::runtime_error("input changed while reading: " + path.string());
+                }
+                truncate_file(m_file, payloadOffset + total);
+                m_offset = payloadOffset + total;
+
+                entry.method = 0;
+                entry.crc = crc;
+                entry.compressedSize = total;
+                entry.uncompressedSize = total;
+                entry.independent = false;
+                entry.chunkOffsets.clear();
+
+                // The local header was written before compression; patch its
+                // method field now that the entry is stored.
+                if (file_seek(m_file, entry.localOffset + 8) != 0) {
+                    throw std::runtime_error("cannot seek output: " + path.string());
+                }
+                write_u16(m_file, 0);
+                if (file_seek(m_file, m_offset) != 0) {
+                    throw std::runtime_error("cannot seek output: " + path.string());
+                }
+            }
+
+            if (((entry.uncompressedSize >= ZIP64_THRESHOLD)
+                 || (entry.compressedSize >= 0xFFFFFFFFULL)) && !entry.zip64) {
                 throw std::runtime_error("entry grew into ZIP64 range unexpectedly: " + path.string());
             }
         }

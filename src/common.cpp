@@ -19,6 +19,7 @@
     #include <sys/stat.h>
     #include <sys/utime.h>
 #else
+    #include <fcntl.h>
     #include <sys/stat.h>
     #include <sys/time.h>
     #include <unistd.h>
@@ -156,8 +157,9 @@ apply_metadata(const fs::path& path, uint32_t mode, int64_t mtime, bool isDirect
             value - std::chrono::system_clock::now() + fs::file_time_type::clock::now()), error);
     }
 #if !defined(_WIN32)
-    if ((mode & 07777U) != 0) {
-        (void)::chmod(path.c_str(), static_cast<mode_t>(mode & 07777U));
+    // Never restore setuid/setgid/sticky bits from an archive.
+    if ((mode & 0777U) != 0) {
+        (void)::chmod(path.c_str(), static_cast<mode_t>(mode & 0777U));
     }
     (void)isDirectory;
 #else
@@ -166,23 +168,70 @@ apply_metadata(const fs::path& path, uint32_t mode, int64_t mtime, bool isDirect
 #endif
 }
 
-fs::path
-make_temp_path(const fs::path& path)
+FILE*
+open_temp_file(const fs::path& path, fs::path& tempPath)
 {
-    std::random_device device;
-    std::mt19937_64 generator(device());
+    // One generator per thread: constructing random_device per temp file is
+    // costly when many files are compressed or extracted concurrently.
+    static thread_local std::mt19937_64 generator = [] {
+        std::random_device device;
+        return std::mt19937_64(device());
+    }();
     const auto directory = path.parent_path().empty() ? fs::path(".") : path.parent_path();
     for (int attempt = 0; attempt < 64; ++attempt) {
         char suffix[24];
         std::snprintf(suffix, sizeof(suffix), ".tmp.%016llx",
                       static_cast<unsigned long long>(generator()));
         const auto candidate = directory / (path.filename().string() + suffix);
-        std::error_code error;
-        if (!fs::exists(candidate, error)) {
-            return candidate;
+#if defined(_WIN32)
+        const int fd = _wopen(candidate.wstring().c_str(),
+                              _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY,
+                              _S_IREAD | _S_IWRITE);
+#else
+        const int fd = ::open(candidate.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+#endif
+        if (fd < 0) {
+            if (errno == EEXIST) {
+                continue;
+            }
+            throw std::runtime_error("cannot create temporary file near '"
+                                     + path.string() + "': " + std::strerror(errno));
         }
+#if defined(_WIN32)
+        FILE* file = _fdopen(fd, "wb");
+#else
+        FILE* file = fdopen(fd, "wb");
+#endif
+        if (file == nullptr) {
+#if defined(_WIN32)
+            _close(fd);
+#else
+            ::close(fd);
+#endif
+            throw std::runtime_error("cannot open temporary file near '"
+                                     + path.string() + "': " + std::strerror(errno));
+        }
+        tempPath = candidate;
+        return file;
     }
-    throw std::runtime_error("cannot create a temporary path near '" + path.string() + "'");
+    throw std::runtime_error("cannot create a temporary file near '" + path.string() + "'");
+}
+
+void
+truncate_file(FILE* file, uint64_t size)
+{
+    if (std::fflush(file) != 0) {
+        throw std::runtime_error("flush failed");
+    }
+#if defined(_WIN32)
+    if (_chsize_s(_fileno(file), static_cast<__int64>(size)) != 0) {
+        throw std::runtime_error("cannot truncate output file");
+    }
+#else
+    if (::ftruncate(fileno(file), static_cast<off_t>(size)) != 0) {
+        throw std::runtime_error("cannot truncate output file");
+    }
+#endif
 }
 
 void

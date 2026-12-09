@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -58,6 +59,17 @@ store_u64(uint8_t* p, uint64_t v)
 {
     store_u32(p, static_cast<uint32_t>(v));
     store_u32(p + 4, static_cast<uint32_t>(v >> 32U));
+}
+
+// Returns true when a + b would overflow uint64_t; otherwise stores the result.
+inline bool
+add_overflow_u64(uint64_t a, uint64_t b, uint64_t& result)
+{
+    if (a > (std::numeric_limits<uint64_t>::max() - b)) {
+        return true;
+    }
+    result = a + b;
+    return false;
 }
 
 inline uint32_t
@@ -173,6 +185,9 @@ write_u64(FILE* file, uint64_t v)
     write_all(file, b, sizeof(b));
 }
 
+// Flush and truncate a seekable output file to `size` bytes.
+void truncate_file(FILE* file, uint64_t size);
+
 // ---------------------------------------------------------------------------
 // Metadata
 // ---------------------------------------------------------------------------
@@ -209,6 +224,9 @@ void remove_quiet(const fs::path& path);
 // Open a binary file. Throws on failure.
 FILE* open_file(const fs::path& path, const char* mode);
 
-fs::path make_temp_path(const fs::path& path);
+// Create a uniquely named temporary file next to `path` using an exclusive
+// create, so an existing path or symlink can never be followed.  The chosen
+// path is written to `tempPath`.
+FILE* open_temp_file(const fs::path& path, fs::path& tempPath);
 
 }  // namespace pizi

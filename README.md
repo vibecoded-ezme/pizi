@@ -86,6 +86,11 @@ compatibility. `pizi x archive.zip path...` extracts only the matching entry or
 directory prefix. `pizi t` decodes everything and verifies sizes and CRC32
 without writing files.
 
+`-m auto` stores an entry whenever DEFLATE would not make it smaller, and the
+same decision applies to large streamed entries and small concurrently
+compressed entries. `-m deflate` always deflates; `-0` or `-m store` always
+stores.
+
 ## Compatibility
 
 Archives use only standard ZIP method 0 and method 8. Compression never

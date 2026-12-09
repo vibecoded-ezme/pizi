@@ -16,6 +16,18 @@ on the ZIP container.
   boundaries. This is the only compression mode.
 - CRC32 is computed with `libdeflate_crc32` while reading input.
 
+Method selection follows one rule for every path (streamed large entries and
+concurrently precompressed small entries):
+
+- `-m auto` (default) stores an entry whenever DEFLATE does not make it
+  smaller, including empty entries.
+- `-m deflate` always emits DEFLATE, even when it grows the data.
+- `-0` or `-m store` always stores.
+
+For a streamed entry that auto mode decides to store, the compressed bytes are
+rewritten in place with the raw data and the output is truncated, so the
+decision does not require a second archive pass for compressible data.
+
 ### Archive container (`src/zip_write.cpp`, `src/zip_read.cpp`)
 
 - Implements local file headers, data descriptors, central directory, ZIP64
@@ -116,15 +128,42 @@ archive (809 MiB) decodes with about 49 MiB RSS.
 - No thread pool is shared between compression and extraction; each phase is
   single-purpose.
 
+## Performance notes
+
+- The central directory is read through a 4 MiB block window instead of one
+  seek/read per entry; the windowed reader falls back to an exact read for
+  entries larger than the window.
+- The destination is canonicalized once per extraction, and directories already
+  created by a sibling entry are remembered so they are not recreated. One
+  archive handle is opened per extraction worker instead of per entry.
+- rapidgzip decoder clones share the archive descriptor on POSIX, where reads
+  use `pread`; Windows keeps one handle per clone because it uses seek+read.
+- Chunk buffers are swapped between the pipeline and the caller and kept alive
+  across chunks, so the steady state does not allocate per chunk.
+- DOS timestamps are memoized (bounded cache) to avoid repeated `mktime` calls
+  on archives with many entries.
+
 ## Memory and safety
 
 - Output files are written to a temporary file in the destination directory and
-  atomically committed with a rename.
-- Extraction rejects absolute paths, drive-letter paths, `..` components, and
-  symlink entries.
-- ZIP64 sizes and offsets are validated while parsing.
-- Entries exceeding the declared uncompressed size are rejected.
+  atomically committed with a rename. Temporary files are created with an
+  exclusive create so an existing path or symlink cannot be followed.
+- Extraction rejects absolute paths, drive-letter and drive-relative paths,
+  `..` components, NUL and other control characters, and (on Windows) reserved
+  device names and trailing dots or spaces.
+- The resolved extraction path must remain within the destination directory,
+  which catches symlinked parent directories.
+- Restored permissions are masked to `0777`; setuid, setgid, and sticky bits
+  from the archive are never applied.
+- ZIP64 sizes and offsets are validated with overflow-checked arithmetic while
+  parsing, and entry data must lie inside the archive.
+- The central directory is parsed incrementally with entry-count and metadata
+  limits instead of being loaded into one attacker-sized buffer.
+- Independent-chunk size and chunk-count limits bound decompression buffers.
+- Decompression rejects entries that produce more bytes than declared.
 - CRC32 is verified for every file, including `t`.
+- Thread-creation failures join already-started workers instead of terminating
+  the process.
 
 ## musl allocator
 

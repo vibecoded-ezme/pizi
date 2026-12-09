@@ -94,6 +94,8 @@ private:
 
     fs::path m_target;
     fs::path m_temp;
+    fs::path m_targetCanonical;
+    fs::path m_tempCanonical;
     FILE* m_file{ nullptr };
     WriteOptions m_options;
     std::vector<CentralEntry> m_entries;

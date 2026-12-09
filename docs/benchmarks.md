@@ -20,13 +20,15 @@ Tools and backends:
 
 | Tool | Version | Compression | Decompression |
 | --- | --- | --- | --- |
-| `pizi` | 0.1.0 | zlib-ng 2.3.3 (chunked), libdeflate 1.27 (single chunk) | libdeflate 1.27 (1T), rapidgzip 0.16.2 + zlib-ng 2.3.3 (parallel/fallback) |
+| `pizi` | 0.2.0 | zlib-ng 2.3.3 (chunked), libdeflate 1.27 (single chunk) | libdeflate 1.27 (1T), rapidgzip 0.16.2 + zlib-ng 2.3.3 (parallel/fallback) |
 | Info-ZIP `zip` / `unzip` | 3.0 / 6.00 | zlib 1.4 | zlib 1.4 |
 | 7-Zip | 26.06 | DEFLATE | DEFLATE |
 | libarchive `bsdtar` | 3.8.11 | zlib 1.4 | zlib 1.4 |
 
 `pizi` was built in Release mode with default options, including ISA-L 2.32.1
-for rapidgzip decoding. Compression is unaffected by ISA-L.
+for rapidgzip decoding. Compression is unaffected by ISA-L. The main tables use
+the default platform allocator; the optional mimalloc builds are covered in
+[Allocator: mimalloc](#allocator-mimalloc).
 
 Competitor settings are their strongest configurations:
 
@@ -51,12 +53,12 @@ Each cell is compression ratio / throughput in MB/s. Larger ratio is better.
 
 | Level | Info-ZIP `zip` | 7-Zip | libarchive | pizi |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 2.739× / 86.3 | 3.017× / 54.1 | 2.743× / 100.0 | 2.249× / 244.8 |
-| 6 | 3.106× / 28.6 | 3.229× / 11.4 | 3.106× / 29.1 | 3.068× / 72.3 |
-| 9 | 3.133× / 11.8 | 3.275× / 1.8 | 3.133× / 11.9 | 3.128× / 29.1 |
+| 1 | 2.739× / 109.0 | 3.017× / 69.1 | 2.743× / 129.0 | 2.249× / 291.2 |
+| 6 | 3.106× / 36.6 | 3.229× / 14.4 | 3.106× / 37.3 | 3.068× / 90.3 |
+| 9 | 3.133× / 15.2 | 3.275× / 2.2 | 3.133× / 15.1 | 3.128× / 37.0 |
 
-At one thread pizi is 2.5–2.8× faster than Info-ZIP and libarchive at levels
-1 and 6, and 2.5× faster at level 9. It gives up ratio relative to 7-Zip,
+At one thread pizi is 2.4× faster than Info-ZIP and libarchive at level 6, and
+2.4–2.7× faster at levels 1 and 9. It gives up ratio relative to 7-Zip,
 especially at level 9, where 7-Zip allocates far more effort. pizi's level 9
 ratio is 3.128×, between Info-ZIP/libarchive (3.133×) and pizi level 6
 (3.068×).
@@ -67,22 +69,23 @@ Only pizi scales; the other tools are single-threaded.
 
 | Level | pizi |
 | ---: | ---: |
-| 1 | 2.249× / 1209.4 |
-| 6 | 3.068× / 403.7 |
-| 9 | 3.128× / 164.0 |
+| 1 | 2.249× / 1323.5 |
+| 6 | 3.068× / 498.6 |
+| 9 | 3.128× / 207.0 |
 
 ### Twelve threads
 
 | Level | pizi |
 | ---: | ---: |
-| 1 | 2.249× / 1358.1 |
-| 6 | 3.068× / 547.6 |
-| 9 | 3.128× / 245.9 |
+| 1 | 2.249× / 1267.9 |
+| 6 | 3.068× / 633.5 |
+| 9 | 3.128× / 303.9 |
 
-pizi reaches 1.36 GB/s at level 1 and 548 MB/s at level 6. Level 9 is
-compute-bound and reaches 246 MB/s. The chunk size is 1 MiB; level-1 and
-level-6 ratios are identical across thread counts because every chunk is
-independently compressed.
+pizi reaches about 1.3 GB/s at level 1 and 634 MB/s at level 6. Level 9 is
+compute-bound and reaches 304 MB/s. Level 1 is slightly faster with six threads
+than with twelve: the workload is memory-bound and SMT siblings contend. The
+chunk size is 1 MiB; ratios are identical across thread counts because every
+chunk is independently compressed.
 
 ## Decompression
 
@@ -98,31 +101,32 @@ Both contain the same 211,948,032-byte corpus.
 
 | Decompressor | 1 thread | 6 threads | 12 threads |
 | --- | ---: | ---: | ---: |
-| Info-ZIP `unzip -p` | 179.2 | — | — |
-| 7-Zip `t` | 252.8 | 251.8 | 252.9 |
-| libarchive `bsdtar -xOf` | 372.7 | — | — |
-| pizi | 838.2 | 1355.5 | 1627.9 |
+| Info-ZIP `unzip -p` | 229.9 | — | — |
+| 7-Zip `t` | 321.1 | 319.0 | 324.9 |
+| libarchive `bsdtar -xOf` | 478.1 | — | — |
+| pizi | 1014.7 | 1604.6 | 1797.2 |
 
-At one thread pizi uses libdeflate for the whole entry and is 2.2× faster than
-libarchive and 4.7× faster than Info-ZIP. At multiple threads it falls back to
+At one thread pizi uses libdeflate for the whole entry and is 2.1× faster than
+libarchive and 4.4× faster than Info-ZIP. At multiple threads it falls back to
 rapidgzip because the 7-Zip stream has no pizi chunk table. pizi still reaches
-1.63 GB/s at 12 threads; the single-threaded tools are unchanged.
+1.80 GB/s at 12 threads; the single-threaded tools are unchanged.
 
 ### Independent-block ZIP input
 
 | Decompressor | 1 thread | 6 threads | 12 threads |
 | --- | ---: | ---: | ---: |
-| Info-ZIP `unzip -p` | 183.8 | — | — |
-| 7-Zip `t` | 265.1 | 265.6 | 261.3 |
-| libarchive `bsdtar -xOf` | 375.9 | — | — |
-| pizi | 840.7 | 3400.3 | 2835.0 |
+| Info-ZIP `unzip -p` | 234.4 | — | — |
+| 7-Zip `t` | 334.4 | 334.1 | 330.4 |
+| libarchive `bsdtar -xOf` | 484.9 | — | — |
+| pizi | 1023.0 | 4809.5 | 3793.2 |
 
 The independent chunk table lets pizi decode chunks directly with libdeflate
 instead of reconstructing rapidgzip windows. At six threads pizi reaches
-3.40 GB/s, 9.0× faster than libarchive and 12.8× faster than 7-Zip. Twelve
+4.81 GB/s, 9.9× faster than libarchive and 14.4× faster than 7-Zip. Twelve
 threads are slower than six on this machine because of scheduling and
-output-write overhead. Peak RSS is about 29 MiB at six threads versus 273 MiB
-for the whole-entry one-thread path.
+output-write overhead. Peak RSS is about 34 MiB at six threads versus 273 MiB
+for the whole-entry one-thread path. Optional mimalloc builds raise these
+throughputs further; see [Allocator: mimalloc](#allocator-mimalloc).
 
 ## Multi-file archive
 
@@ -134,26 +138,26 @@ created with 12 threads.
 
 | Tool | Threads | MB/s | Ratio | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| pizi | 1 | 71.5 | 3.068× | 9 MiB |
-| pizi | 6 | 298.4 | 3.068× | 36 MiB |
-| pizi | 12 | 427.5 | 3.068× | 67 MiB |
-| Info-ZIP `zip -6` | 1 | 28.5 | 3.106× | 11 MiB |
-| 7-Zip `-mx=6` | 1 | 11.3 | 3.229× | 12 MiB |
-| libarchive level 6 | 1 | 28.9 | 3.107× | 11 MiB |
+| pizi | 1 | 90.3 | 3.068× | 13 MiB |
+| pizi | 6 | 373.5 | 3.068× | 40 MiB |
+| pizi | 12 | 498.3 | 3.068× | 70 MiB |
+| Info-ZIP `zip -6` | 1 | 36.4 | 3.106× | 13 MiB |
+| 7-Zip `-mx=6` | 1 | 14.3 | 3.229× | 13 MiB |
+| libarchive level 6 | 1 | 37.2 | 3.107× | 13 MiB |
 
-Per-entry startup and the smaller average entry size cost about 22% versus the
-single-file archive at 12 threads (427.5 vs 547.6 MB/s).
+Per-entry startup and the smaller average entry size cost about 21% versus the
+single-file archive at 12 threads (498.3 vs 633.5 MB/s).
 
 ### Decompression
 
 | Decompressor | 1 thread | 6 threads | 12 threads |
 | --- | ---: | ---: | ---: |
-| Info-ZIP `unzip -p` | 184.0 | — | — |
-| 7-Zip `t` | 263.4 | 264.7 | 265.0 |
-| libarchive `bsdtar -xOf` | 380.0 | — | — |
-| pizi | 803.0 | 1705.3 | 1546.5 |
+| Info-ZIP `unzip -p` | 230.7 | — | — |
+| 7-Zip `t` | 331.4 | 335.7 | 333.7 |
+| libarchive `bsdtar -xOf` | 478.6 | — | — |
+| pizi | 1007.2 | 2120.8 | 1870.5 |
 
-pizi is 4.5× faster than libarchive at one thread and 4.5× faster at six
+pizi is 4.4× faster than libarchive at one thread and 4.4× faster at six
 threads. As with the single-file independent archive, six threads beat twelve
 on this machine.
 
@@ -165,23 +169,23 @@ archive described above.
 
 | Threads | Compress MB/s | Decompress independent | Decompress generic |
 | ---: | ---: | ---: | ---: |
-| 1 | 70.9 | 838.8 | 852.3 |
-| 2 | 143.5 | 846.7 | 847.1 |
-| 4 | 280.2 | 3040.2 | 1011.9 |
-| 6 | 398.6 | 3525.1 | 1320.0 |
-| 8 | 463.7 | 3441.2 | 1499.4 |
-| 12 | 545.5 | 2669.3 | 1637.6 |
+| 1 | 88.5 | 998.2 | 1050.2 |
+| 2 | 178.9 | 1021.6 | 1050.3 |
+| 4 | 352.1 | 4060.9 | 1219.9 |
+| 6 | 501.0 | 4878.2 | 1618.4 |
+| 8 | 550.1 | 4783.9 | 1765.5 |
+| 12 | 646.9 | 3804.5 | 1776.2 |
 
 Peak RSS:
 
 | Threads | Compress | Decompress independent | Decompress generic |
 | ---: | ---: | ---: | ---: |
-| 1 | 11 MiB | 272 MiB | 269 MiB |
-| 2 | 18 MiB | 273 MiB | 269 MiB |
-| 4 | 29 MiB | 23 MiB | 79 MiB |
-| 6 | 39 MiB | 29 MiB | 97 MiB |
-| 8 | 51 MiB | 35 MiB | 119 MiB |
-| 12 | 77 MiB | 46 MiB | 174 MiB |
+| 1 | 13 MiB | 273 MiB | 269 MiB |
+| 2 | 21 MiB | 273 MiB | 269 MiB |
+| 4 | 30 MiB | 28 MiB | 81 MiB |
+| 6 | 39 MiB | 34 MiB | 93 MiB |
+| 8 | 48 MiB | 43 MiB | 136 MiB |
+| 12 | 67 MiB | 57 MiB | 182 MiB |
 
 Notes:
 
@@ -200,10 +204,55 @@ for ordinary foreign DEFLATE streams. On the 7-Zip generic input at 12 threads:
 
 | Build | Generic ZIP decompression |
 | --- | ---: |
-| ISA-L off | 1396 MB/s |
-| ISA-L on | 1558 MB/s |
+| ISA-L off | 1656 MB/s |
+| ISA-L on | 1886 MB/s |
 
-ISA-L improves the rapidgzip fallback by about 12%.
+ISA-L improves the rapidgzip fallback by about 14%.
+
+## Allocator: mimalloc
+
+mimalloc is optional and off by default. Two modes are available:
+
+- `-DPIZI_MIMALLOC_SELECTIVE=ON` links mimalloc without a global override and
+  uses it only for independent-chunk decompression buffers. Generic ZIP paths
+  keep the platform allocator.
+- `-DPIZI_MIMALLOC=ON` replaces `malloc`/`new` globally.
+
+The same independent-block archive as above (pizi level 6, 12 threads, 1 MiB
+chunks, 69,090,242 bytes), decoded with `pizi t`:
+
+| Allocator | 1 thread | 6 threads | 12 threads | Peak RSS, 12T |
+| --- | ---: | ---: | ---: | ---: |
+| default | 1028.0 | 4764.9 | 3668.7 | 57 MiB |
+| selective mimalloc | 1016.3 | 5713.9 | 4847.0 | 66 MiB |
+| global mimalloc | 1031.7 | 5721.6 | 4805.8 | 73 MiB |
+
+These runs are separate from the tables above, so the default column differs
+from them by a few percent.
+
+At six threads selective mimalloc improves independent decompression by 19.9%
+and at twelve threads by 32.1%, at the cost of about 9 MiB more RSS at twelve
+threads. One thread is unaffected because it uses the whole-entry libdeflate
+path, which does not allocate chunk buffers.
+
+Effect on the other paths at 12 threads:
+
+| Workload | default | selective | global |
+| --- | ---: | ---: | ---: |
+| Generic 7-Zip ZIP | 1835.4 | 1866.1 | 1377.2 |
+| Multi-file archive | 1860.5 | 2226.4 | 2307.3 |
+
+The multi-file archive improves as well because its large entries use the
+chunk pipeline. Selective mimalloc leaves the generic rapidgzip fallback
+unchanged, while the global override makes it about 25% slower. For mixed
+workloads, selective mode is the better default choice; global mode only makes
+sense when every workload is a pizi independent archive.
+
+Build with:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPIZI_MIMALLOC_SELECTIVE=ON
+```
 
 ## Reference: pbgz 0.4.1
 
@@ -212,14 +261,15 @@ disabled, so the decompression numbers are a lower bound for pbgz.
 
 | Threads | pbgz compression | pbgz decompression |
 | ---: | ---: | ---: |
-| 1 | 110 MB/s | 797 MB/s |
-| 6 | 613 MB/s | 2086 MB/s |
-| 12 | 751 MB/s | 2836 MB/s |
+| 1 | 136 MB/s | 1011 MB/s |
+| 6 | 758 MB/s | 2526 MB/s |
+| 12 | 867 MB/s | 3616 MB/s |
 
 pbgz's BGZF compression uses libdeflate directly and is faster than pizi's
-parallel chunked compression. pizi's independent decompression is comparable to
-pbgz's rapidgzip path at 12 threads on the 202 MiB corpus (2.67 vs 2.84 GB/s)
-and faster on the 4× corpus (3.76 GB/s).
+parallel chunked compression. pizi's independent decompression is faster than
+pbgz's rapidgzip path: 4.81 GB/s at six threads versus 3.62 GB/s at twelve for
+pbgz, and 3.79 GB/s at twelve threads. The two use different containers, so the
+comparison is about the engines rather than archive compatibility.
 
 ## Reproducing
 

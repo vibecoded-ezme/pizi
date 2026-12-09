@@ -284,6 +284,95 @@ def test_permissions(base):
     check(mode & 0o777 == 0o640, f"perms: mode preserved ({oct(mode)})")
 
 
+def test_auto_method(base):
+    root = base / "auto-source"
+    root.mkdir()
+    random_path = root / "random.bin"
+    random_path.write_bytes(os.urandom(300 * 1024))
+    text_path = root / "text.txt"
+    text_path.write_text("hello world\n" * 20000)
+    (root / "empty.bin").write_bytes(b"")
+
+    def methods(path):
+        with zipfile.ZipFile(path) as z:
+            return {i.filename.rsplit("/", 1)[-1]: i.compress_type
+                    for i in z.infolist()}
+
+    # Streamed path: a solo file is never precompressed.
+    archive = base / "auto-streamed.zip"
+    result = run(["a", "-f", str(archive), str(random_path)])
+    check(result.returncode == 0, f"auto: streamed create ({result.stderr.strip()})")
+    check(methods(archive)["random.bin"] == zipfile.ZIP_STORED,
+          "auto: incompressible streamed entry is stored")
+
+    # Streamed multi-chunk path with a small block size.
+    archive = base / "auto-streamed-multichunk.zip"
+    result = run(["a", "-f", "-b", "16", "-p", "4", str(archive), str(random_path)])
+    check(result.returncode == 0, f"auto: streamed multichunk create ({result.stderr.strip()})")
+    check(methods(archive)["random.bin"] == zipfile.ZIP_STORED,
+          "auto: incompressible multichunk entry is stored")
+
+    # Precompressed path: several small files are compressed concurrently.
+    archive = base / "auto-group.zip"
+    result = run(["a", "-f", "-p", "4", str(archive), str(root)])
+    check(result.returncode == 0, f"auto: group create ({result.stderr.strip()})")
+    grouped = methods(archive)
+    check(grouped["random.bin"] == zipfile.ZIP_STORED,
+          "auto: incompressible grouped entry is stored")
+    check(grouped["text.txt"] == zipfile.ZIP_DEFLATED,
+          "auto: compressible grouped entry is deflated")
+    check(grouped["empty.bin"] == zipfile.ZIP_STORED, "auto: empty entry is stored")
+
+    out = base / "out-auto-group"
+    out.mkdir()
+    result = run(["x", "-f", "-C", str(out), str(archive)])
+    check(result.returncode == 0, f"auto: group extract ({result.stderr.strip()})")
+    check((out / "auto-source" / "random.bin").read_bytes() == random_path.read_bytes(),
+          "auto: stored entry round trip")
+    check((out / "auto-source" / "text.txt").read_text() == text_path.read_text(),
+          "auto: deflated entry round trip")
+
+    # Explicit deflate never falls back to store, even when it grows.
+    archive = base / "auto-forced.zip"
+    result = run(["a", "-f", "-m", "deflate", str(archive), str(random_path)])
+    check(result.returncode == 0, f"auto: forced deflate create ({result.stderr.strip()})")
+    check(methods(archive)["random.bin"] == zipfile.ZIP_DEFLATED,
+          "auto: explicit deflate is not overridden")
+
+
+def test_setuid_stripped(base):
+    if os.name != "posix":
+        return
+    archive = base / "setuid.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        info = zipfile.ZipInfo("evil.sh")
+        info.external_attr = 0o4755 << 16
+        z.writestr(info, "#!/bin/sh\n")
+    out = base / "out-setuid"
+    out.mkdir()
+    result = run(["x", "-f", "-C", str(out), str(archive)])
+    check(result.returncode == 0, "setuid: extract")
+    mode = stat.S_IMODE((out / "evil.sh").stat().st_mode)
+    check(mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX) == 0,
+          f"setuid: privileged bits stripped ({oct(mode)})")
+
+
+def test_symlink_parent_rejected(base):
+    if os.name != "posix":
+        return
+    archive = base / "symlink-parent.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("link/pwn.txt", "owned")
+    out = base / "out-symlink-parent"
+    outside = base / "outside"
+    out.mkdir()
+    outside.mkdir()
+    os.symlink(outside, out / "link")
+    result = run(["x", "-f", "-C", str(out), str(archive)])
+    check(result.returncode != 0, "symlink parent: rejected")
+    check(not (outside / "pwn.txt").exists(), "symlink parent: no file outside destination")
+
+
 def main():
     if not Path(PIZI).exists():
         print("missing pizi executable:", PIZI)
@@ -305,6 +394,9 @@ def main():
         test_empty_archive(base)
         test_timestamps(base)
         test_permissions(base)
+        test_auto_method(base)
+        test_setuid_stripped(base)
+        test_symlink_parent_rejected(base)
     finally:
         shutil.rmtree(base, ignore_errors=True)
 

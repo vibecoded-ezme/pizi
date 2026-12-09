@@ -43,17 +43,17 @@ struct CountingWriter
     }
 };
 
-std::vector<uint8_t>
-read_chunk(FILE* input, size_t chunkSize, size_t& bytesRead, bool& eof)
+void
+read_chunk(FILE* input, size_t chunkSize, std::vector<uint8_t>& buffer,
+           size_t& bytesRead, bool& eof)
 {
-    std::vector<uint8_t> buffer(chunkSize);
+    buffer.resize(chunkSize);
     bytesRead = std::fread(buffer.data(), 1, chunkSize, input);
     if ((bytesRead == 0) && std::ferror(input)) {
         throw std::runtime_error("read error");
     }
     eof = bytesRead < chunkSize && std::feof(input) != 0;
     buffer.resize(bytesRead);
-    return buffer;
 }
 
 void
@@ -130,8 +130,23 @@ public:
         m_slots(m_window),
         m_workers(threads)
     {
-        for (size_t i = 0; i < m_threads; ++i) {
-            m_workers[i] = std::thread([this] { worker_loop(); });
+        try {
+            for (size_t i = 0; i < m_threads; ++i) {
+                m_workers[i] = std::thread([this] { worker_loop(); });
+            }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stop = true;
+            }
+            m_work.notify_all();
+            m_done.notify_all();
+            for (auto& worker : m_workers) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+            throw;
         }
     }
 
@@ -155,7 +170,7 @@ public:
 
     void
     submit(size_t index,
-           std::vector<uint8_t> input,
+           std::vector<uint8_t>& input,
            bool last)
     {
         {
@@ -164,7 +179,8 @@ public:
                 throw std::runtime_error("compression failed");
             }
             auto& slot = m_slots[index];
-            slot.input = std::move(input);
+            // Swap instead of move so the caller keeps a reusable buffer.
+            slot.input.swap(input);
             slot.output.clear();
             slot.last = last;
             slot.done = false;
@@ -201,7 +217,7 @@ private:
         } catch (...) {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_error = std::current_exception();
-            m_done.notify_all();
+            m_done.notify_one();
             return;
         }
 
@@ -225,11 +241,11 @@ private:
                 std::lock_guard<std::mutex> lock(m_mutex);
                 slot.input.clear();
                 slot.done = true;
-                m_done.notify_all();
+                m_done.notify_one();
             } catch (...) {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_error = std::current_exception();
-                m_done.notify_all();
+                m_done.notify_one();
                 break;
             }
         }
@@ -324,7 +340,7 @@ compress_deflate(FILE* input,
     auto readNext = [&](Pending& pending) -> bool {
         size_t bytesRead = 0;
         bool eof = false;
-        pending.data = read_chunk(input, chunkSize, bytesRead, eof);
+        read_chunk(input, chunkSize, pending.data, bytesRead, eof);
         if (pending.data.empty() && eof) {
             return false;
         }
@@ -348,6 +364,11 @@ compress_deflate(FILE* input,
     Pending next;
     bool haveNext = readNext(next);
 
+    auto advance = [&]() {
+        pending.data.swap(next.data);
+        pending.crc = next.crc;
+    };
+
     if (nThreads == 1) {
         z_stream zs{};
         init_raw_deflate(zs, level);
@@ -366,7 +387,7 @@ compress_deflate(FILE* input,
                 if (last) {
                     break;
                 }
-                pending = std::move(next);
+                advance();
                 haveNext = readNext(next);
             }
             deflateEnd(&zs);
@@ -392,16 +413,16 @@ compress_deflate(FILE* input,
         const size_t slot = static_cast<size_t>(submitIndex % window);
         totalCrc = crc32_update(totalCrc, item.data.data(), item.data.size());
         totalUncompressed += item.data.size();
-        pipeline.submit(slot, std::move(item.data), last);
+        pipeline.submit(slot, item.data, last);
         ++submitIndex;
     };
 
+    std::vector<uint8_t> compressed;
     auto drain = [&](bool waitAll) {
         while (writeIndex < submitIndex) {
             if (!waitAll && (submitIndex - writeIndex) < window) {
                 break;
             }
-            std::vector<uint8_t> compressed;
             pipeline.wait(static_cast<size_t>(writeIndex % window), compressed);
             writer.write(compressed.data(), compressed.size());
             chunkOffsets.push_back(writer.count);
@@ -415,7 +436,7 @@ compress_deflate(FILE* input,
         if (last) {
             break;
         }
-        pending = std::move(next);
+        advance();
         haveNext = readNext(next);
         drain(false);
     }

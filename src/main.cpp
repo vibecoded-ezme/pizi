@@ -231,6 +231,17 @@ parse_options(int argc, char** argv, Options& options)
     return true;
 }
 
+std::string
+printable_name(const std::string& name)
+{
+    std::string result;
+    result.reserve(name.size());
+    for (unsigned char c : name) {
+        result.push_back((c < 0x20 || c == 0x7F) ? '?' : static_cast<char>(c));
+    }
+    return result;
+}
+
 void
 list_archive(const pizi::ZipReader& reader, const std::vector<std::string>& filters)
 {
@@ -256,9 +267,10 @@ list_archive(const pizi::ZipReader& reader, const std::vector<std::string>& filt
         std::strftime(time, sizeof(time), "%H:%M:%S", &tm);
         const char* method = entry.method == 0 ? "Store" : (entry.method == 8 ? "Defl" : "????");
         const bool slash = !entry.name.empty() && entry.name.back() == '/';
+        const std::string displayName = printable_name(entry.name);
         std::printf("%10llu  %s  %s  %-6s  %08x  %s%s\n",
                     static_cast<unsigned long long>(entry.uncompressedSize),
-                    date, time, method, entry.crc, entry.name.c_str(),
+                    date, time, method, entry.crc, displayName.c_str(),
                     (entry.isDirectory && !slash) ? "/" : "");
     }
     std::printf("%llu entries, %llu -> %llu bytes\n",

@@ -59,6 +59,7 @@ libraries. `PREFIX` defaults to the CMake install prefix (`/usr/local`).
 - `PIZI_PIE=ON|OFF` (default ON): build a PIE. Disable it for fully static musl
   builds, where the fetched static dependencies are not built as PIC.
 - `PIZI_PGO=generate|use` and `PIZI_PGO_DIR`: two-stage PGO for zlib-ng.
+  Requires GCC.
 - `PIZI_BUILD_TESTS=ON|OFF` (default ON): register the Python integration test
   with CTest when Python 3 is available.
 
@@ -71,7 +72,8 @@ builds add FORTIFY.
 - libdeflate `v1.27`
 - zlib-ng `2.3.3` (zlib-compatible mode)
 - rapidgzip `rapidgzip-v0.16.2` (headers only)
-- mimalloc (optional, pinned commit, fetched only with `PIZI_MIMALLOC=ON`)
+- mimalloc (optional, pinned commit, fetched only with `PIZI_MIMALLOC=ON` or
+  `PIZI_MIMALLOC_SELECTIVE=ON`)
 
 CMake fetches dependency sources into the build directory; they are not
 committed.
@@ -87,10 +89,11 @@ with `-DPIZI_WITH_ISAL=OFF` or prevent fetching with
 ctest --test-dir build --output-on-failure
 ```
 
-The integration test covers round trips, STORE/DEFLATE, independent mode,
-ZIP64 extra fields, data descriptors, foreign archives, CRC corruption,
-path traversal rejection, filters, timestamps, and permission preservation. It also checks
-`unzip -t` and `7z t` when those tools are installed.
+The integration test covers round trips, STORE/DEFLATE, independent chunks,
+automatic method selection, ZIP64 extra fields, data descriptors, foreign
+archives, CRC corruption, path traversal and symlink-parent rejection, filters,
+timestamps, permissions (including setuid stripping), and empty archives. It
+also checks `unzip -t` and `7z t` when those tools are installed.
 
 ## Windows cross-builds
 
