@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <exception>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -27,6 +29,8 @@
     #include <io.h>
 #else
     #include <fcntl.h>
+    #include <sys/stat.h>
+    #include <sys/types.h>
     #include <unistd.h>
 #endif
 
@@ -51,6 +55,7 @@ validate_entry_name(const std::string& name)
     }
 }
 
+#if defined(_WIN32)
 bool
 path_is_within(const fs::path& root, const fs::path& candidate)
 {
@@ -63,6 +68,7 @@ path_is_within(const fs::path& root, const fs::path& candidate)
     }
     return true;
 }
+#endif
 
 #if defined(_WIN32)
 bool
@@ -287,6 +293,9 @@ find_eocd(FILE* file, uint64_t fileSize)
     if (load_u32(record) != ZIP64_EOCD_SIGNATURE) {
         throw std::runtime_error("invalid ZIP64 archive (bad end record)");
     }
+    if (load_u64(record + 4) < 44) {
+        throw std::runtime_error("invalid ZIP64 archive (short end record)");
+    }
     info.entries = load_u64(record + 32);
     info.centralSize = load_u64(record + 40);
     info.centralOffset = load_u64(record + 48);
@@ -317,6 +326,149 @@ close_fd(int fd)
 #endif
 }
 
+#if !defined(_WIN32)
+// Race-safe extraction helpers.  Paths are walked component by component with
+// openat(O_NOFOLLOW), so a symlink swapped in by another process can never
+// redirect a write outside the destination directory.
+class ScopedFd
+{
+public:
+    ScopedFd() = default;
+    explicit ScopedFd(int fd) : m_fd(fd) {}
+    ~ScopedFd() { reset(); }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&& other) noexcept : m_fd(other.m_fd) { other.m_fd = -1; }
+    ScopedFd& operator=(ScopedFd&& other) noexcept
+    {
+        if (this != &other) {
+            reset();
+            m_fd = other.m_fd;
+            other.m_fd = -1;
+        }
+        return *this;
+    }
+    int get() const noexcept { return m_fd; }
+    bool valid() const noexcept { return m_fd >= 0; }
+    int release() noexcept
+    {
+        const int fd = m_fd;
+        m_fd = -1;
+        return fd;
+    }
+    void reset(int fd = -1) noexcept
+    {
+        if (m_fd >= 0) {
+            ::close(m_fd);
+        }
+        m_fd = fd;
+    }
+
+private:
+    int m_fd{ -1 };
+};
+
+std::vector<std::string>
+split_components(const std::string& clean)
+{
+    std::vector<std::string> components;
+    size_t start = 0;
+    while (start <= clean.size()) {
+        const size_t end = clean.find('/', start);
+        if (end == std::string::npos) {
+            if (start < clean.size()) {
+                components.push_back(clean.substr(start));
+            }
+            break;
+        }
+        if (end > start) {
+            components.push_back(clean.substr(start, end - start));
+        }
+        start = end + 1;
+    }
+    return components;
+}
+
+[[noreturn]] void
+throw_path_error(const std::string& what, const std::string& path)
+{
+    throw std::runtime_error(what + " '" + path + "': " + std::strerror(errno));
+}
+
+// Open `clean` relative to `rootFd`, optionally creating missing components.
+// Every component is opened with O_NOFOLLOW and must be a directory.
+int
+open_or_create_directory(int rootFd, const std::string& clean, bool create)
+{
+    const int dupFd = ::fcntl(rootFd, F_DUPFD_CLOEXEC, 0);
+    if (dupFd < 0) {
+        throw std::runtime_error("cannot duplicate extraction directory handle");
+    }
+    ScopedFd current(dupFd);
+    for (const auto& component : split_components(clean)) {
+        int next = ::openat(current.get(), component.c_str(),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if ((next < 0) && (errno == ENOENT) && create) {
+            if ((::mkdirat(current.get(), component.c_str(), 0777) != 0)
+                && (errno != EEXIST)) {
+                throw_path_error("cannot create directory", component);
+            }
+            next = ::openat(current.get(), component.c_str(),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        }
+        if (next < 0) {
+            throw_path_error("unsafe or missing directory component", component);
+        }
+        current.reset(next);
+    }
+    return current.release();
+}
+
+void
+apply_metadata_fd(int fd, uint32_t mode, int64_t mtime)
+{
+    if ((mode & 0777U) != 0) {
+        (void)::fchmod(fd, static_cast<mode_t>(mode & 0777U));
+    }
+    if (mtime > 0) {
+        struct timespec times[2];
+        times[0].tv_sec = 0;
+        times[0].tv_nsec = UTIME_OMIT;
+        times[1].tv_sec = static_cast<time_t>(mtime);
+        times[1].tv_nsec = 0;
+        (void)::futimens(fd, times);
+    }
+}
+
+// Create an exclusive temporary file inside `dirFd`.  O_EXCL guarantees that an
+// existing file or symlink is never followed.
+ScopedFd
+create_temp_at(int dirFd, const std::string& base, std::string& tempName)
+{
+    static thread_local std::mt19937_64 generator = [] {
+        std::random_device device;
+        return std::mt19937_64(device());
+    }();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        char suffix[24];
+        std::snprintf(suffix, sizeof(suffix), ".tmp.%016llx",
+                      static_cast<unsigned long long>(generator()));
+        std::string candidate = base + suffix;
+        const int fd = ::openat(dirFd, candidate.c_str(),
+                                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                                0600);
+        if (fd >= 0) {
+            tempName = std::move(candidate);
+            return ScopedFd(fd);
+        }
+        if (errno != EEXIST) {
+            throw_path_error("cannot create temporary file", candidate);
+        }
+    }
+    throw std::runtime_error("cannot create a temporary file for '" + base + "'");
+}
+#endif
+
 void
 copy_stored(FILE* archive, const ZipEntry& entry, FILE* output, bool testOnly)
 {
@@ -343,6 +495,67 @@ copy_stored(FILE* archive, const ZipEntry& entry, FILE* output, bool testOnly)
     }
 }
 
+void
+decode_entry(const ZipEntry& entry,
+             const fs::path& archivePath,
+             FILE* archive,
+             FILE* output,
+             bool testOnly,
+             const ReadOptions& options)
+{
+    if (entry.method == 0) {
+        copy_stored(archive, entry, output, testOnly);
+        return;
+    }
+    if (entry.method != 8) {
+        throw std::runtime_error("unsupported compression method "
+                                 + std::to_string(entry.method) + ": " + entry.name);
+    }
+    if ((entry.flags & 0x0041U) != 0) {
+        throw std::runtime_error("encrypted ZIP entries are not supported: " + entry.name);
+    }
+
+    DeflateStream stream;
+    stream.archivePath = archivePath;
+    stream.dataOffset = entry.dataOffset;
+    stream.compressedSize = entry.compressedSize;
+    stream.uncompressedSize = entry.uncompressedSize;
+    stream.crc = entry.crc;
+    stream.name = entry.name;
+    stream.independent = entry.independent;
+    stream.chunkSize = entry.chunkSize;
+    stream.chunkOffsets = entry.chunkOffsets;
+
+    const bool parallel = options.threads >= 4
+        && entry.compressedSize >= (4U << 20)
+        && entry.uncompressedSize >= (4U << 20);
+    if (parallel) {
+        if (!decompress_independent(stream, output, testOnly, options.threads)) {
+            if (testOnly) {
+                const int nullFd = open_null_fd();
+                if (nullFd < 0) {
+                    throw std::runtime_error("cannot open null device");
+                }
+                try {
+                    decompress_rapidgzip(stream, nullFd, options.threads, options.chunkSize);
+                } catch (...) {
+                    close_fd(nullFd);
+                    throw;
+                }
+                close_fd(nullFd);
+            } else {
+                std::fflush(output);
+                const int fd = output ? fileno(output) : -1;
+                if (fd < 0) {
+                    throw std::runtime_error("cannot obtain output descriptor");
+                }
+                decompress_rapidgzip(stream, fd, options.threads, options.chunkSize);
+            }
+        }
+    } else if (!decompress_libdeflate(archive, stream, output, testOnly)) {
+        decompress_zlib(archive, stream, output, testOnly);
+    }
+}
 
 }  // namespace
 
@@ -451,6 +664,10 @@ ZipReader::ZipReader(const fs::path& path) :
             || eocd.centralSize > (size - centralOffset)) {
             throw std::runtime_error("invalid ZIP central directory");
         }
+        if (add_overflow_u64(centralOffset, eocd.centralSize, centralEnd)
+            || centralEnd > eocd.centralEnd) {
+            throw std::runtime_error("invalid ZIP central directory (overlaps end record)");
+        }
 
         m_baseOffset = baseOffset;
         parse_central_directory(file, centralOffset, eocd.centralSize, eocd.entries);
@@ -529,7 +746,8 @@ ZipReader::parse_central_directory(FILE* file,
                 const bool wide = (chunkFlags & 0x02) != 0;
                 const uint32_t count = load_u32(extra + extraPos + 6);
                 const size_t width = wide ? 8 : 4;
-                if ((size_t(10) + static_cast<size_t>(count) * width) <= length) {
+                if ((length >= 10)
+                    && (static_cast<size_t>(count) <= (static_cast<size_t>(length) - 10) / width)) {
                     chunkOffsets.clear();
                     chunkOffsets.reserve(count);
                     const uint8_t* q = extra + extraPos + 10;
@@ -555,6 +773,30 @@ ZipReader::parse_central_directory(FILE* file,
                 }
             }
             extraPos += length;
+        }
+
+        if (name.empty()) {
+            throw std::runtime_error("empty ZIP entry name");
+        }
+        if ((uncompressedSize == 0xFFFFFFFFULL)
+            || (compressedSize == 0xFFFFFFFFULL)
+            || (localOffset == 0xFFFFFFFFULL)) {
+            throw std::runtime_error("missing ZIP64 extra field: " + name);
+        }
+        if (entryFlagsIndependent) {
+            bool valid = !chunkOffsets.empty() && (entryChunkSize != 0);
+            uint64_t previous = 0;
+            for (size_t i = 0; valid && i < chunkOffsets.size(); ++i) {
+                const uint64_t value = chunkOffsets[i];
+                if ((value <= previous) || (value >= compressedSize)) {
+                    valid = false;
+                }
+                previous = value;
+            }
+            if (!valid) {
+                entryFlagsIndependent = false;
+                chunkOffsets.clear();
+            }
         }
 
         ZipEntry entry;
@@ -595,8 +837,19 @@ ZipReader::parse_central_directory(FILE* file,
         }
         metadataBytes += entryMetadata;
 
+        uint64_t localHeaderOffset = 0;
+        if (add_overflow_u64(entry.localHeaderOffset, m_baseOffset, localHeaderOffset)
+            || localHeaderOffset >= offset) {
+            throw std::runtime_error("invalid local header offset: " + entry.name);
+        }
         if (!entry.isDirectory) {
             parse_local_header(file, entry);
+            uint64_t dataEnd = 0;
+            if (add_overflow_u64(entry.dataOffset, entry.compressedSize, dataEnd)
+                || dataEnd > offset) {
+                throw std::runtime_error("entry data overlaps central directory: "
+                                         + entry.name);
+            }
         }
         m_entries.push_back(entry);
         pos += entrySize;
@@ -662,6 +915,55 @@ ZipReader::matches(const ZipEntry& entry, const std::vector<std::string>& filter
 }
 
 void
+ZipReader::ensure_directory(ExtractCache& cache, const std::string& clean)
+{
+    if (clean.empty()) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(cache.dirMutex);
+    for (;;) {
+        const auto it = cache.dirState.find(clean);
+        if (it == cache.dirState.end()) {
+            cache.dirState.emplace(clean, 0);
+            break;
+        }
+        if (it->second == 1) {
+            return;
+        }
+        if (it->second == 2) {
+            throw std::runtime_error("cannot create directory '" + clean + "'");
+        }
+        cache.dirCond.wait(lock);
+    }
+    lock.unlock();
+
+    std::string failure;
+    try {
+#if defined(_WIN32)
+        std::error_code error;
+        fs::create_directories(cache.root / fs::u8path(clean), error);
+        if (error) {
+            failure = error.message();
+        }
+#else
+        ScopedFd directory(open_or_create_directory(cache.rootFd, clean, true));
+#endif
+    } catch (const std::exception& error) {
+        failure = error.what();
+    } catch (...) {
+        failure = "unknown error";
+    }
+
+    lock.lock();
+    cache.dirState[clean] = failure.empty() ? 1 : 2;
+    lock.unlock();
+    cache.dirCond.notify_all();
+    if (!failure.empty()) {
+        throw std::runtime_error("cannot create directory '" + clean + "': " + failure);
+    }
+}
+
+void
 ZipReader::extract_one(const ZipEntry& entry,
                        FILE* archive,
                        const fs::path& destination,
@@ -672,8 +974,17 @@ ZipReader::extract_one(const ZipEntry& entry,
     bool directory = false;
     const std::string clean = sanitize_entry_name(entry.name, directory);
     directory = directory || entry.isDirectory;
-    const fs::path target = destination / fs::u8path(clean);
 
+    if (directory && testOnly) {
+        return;
+    }
+    if (testOnly) {
+        decode_entry(entry, m_path, archive, nullptr, true, options);
+        return;
+    }
+
+#if defined(_WIN32)
+    const fs::path target = destination / fs::u8path(clean);
     std::error_code targetError;
     const fs::path resolved = fs::weakly_canonical(target, targetError);
     if (targetError) {
@@ -683,121 +994,117 @@ ZipReader::extract_one(const ZipEntry& entry,
         throw std::runtime_error("unsafe ZIP entry path: " + entry.name);
     }
 
-    auto ensure_directory = [&cache](const fs::path& dir) {
-        if (dir.empty()) {
-            return;
-        }
-        const std::string key = dir.string();
-        {
-            std::lock_guard<std::mutex> lock(cache.dirMutex);
-            if (!cache.createdDirs.insert(key).second) {
-                return;
-            }
-        }
-        std::error_code error;
-        fs::create_directories(dir, error);
-        if (error) {
-            {
-                std::lock_guard<std::mutex> lock(cache.dirMutex);
-                cache.createdDirs.erase(key);
-            }
-            throw std::runtime_error("cannot create directory '" + dir.string()
-                                     + "': " + error.message());
-        }
-    };
-
     if (directory) {
-        if (!testOnly) {
-            ensure_directory(target);
-            apply_metadata(target, entry.externalAttributes >> 16U, entry.mtime, true);
-        }
+        ensure_directory(cache, clean);
+        apply_metadata(target, entry.externalAttributes >> 16U, entry.mtime, true);
         return;
     }
 
-    if (!testOnly) {
-        ensure_directory(target.parent_path());
-        std::error_code error;
-        if (fs::exists(target, error) && !options.force) {
-            throw std::runtime_error("output exists: " + target.string() + " (use -f)");
-        }
+    const size_t slash = clean.rfind('/');
+    ensure_directory(cache, slash == std::string::npos ? std::string() : clean.substr(0, slash));
+
+    std::error_code error;
+    if (fs::exists(target, error) && !options.force) {
+        throw std::runtime_error("output exists: " + target.string() + " (use -f)");
     }
 
     fs::path temp;
     FILE* output = nullptr;
-    int nullFd = -1;
     try {
-        if (!testOnly) {
-            output = open_temp_file(target, temp);
-        }
-
-        if (entry.method == 0) {
-            copy_stored(archive, entry, output, testOnly);
-        } else if (entry.method == 8) {
-            DeflateStream stream;
-            stream.archivePath = m_path;
-            stream.dataOffset = entry.dataOffset;
-            stream.compressedSize = entry.compressedSize;
-            stream.uncompressedSize = entry.uncompressedSize;
-            stream.crc = entry.crc;
-            stream.name = entry.name;
-            stream.independent = entry.independent;
-            stream.chunkSize = entry.chunkSize;
-            stream.chunkOffsets = entry.chunkOffsets;
-
-            const bool parallel = options.threads >= 4
-                && entry.compressedSize >= (4U << 20)
-                && entry.uncompressedSize >= (4U << 20);
-            if (parallel) {
-                if (!decompress_independent(stream, output, testOnly, options.threads)) {
-                    if (testOnly) {
-                        nullFd = open_null_fd();
-                        if (nullFd < 0) {
-                            throw std::runtime_error("cannot open null device");
-                        }
-                        decompress_rapidgzip(stream, nullFd,
-                                             options.threads, options.chunkSize);
-                        close_fd(nullFd);
-                        nullFd = -1;
-                    } else {
-                        std::fflush(output);
-                        const int fd = output ? fileno(output) : -1;
-                        if (fd < 0) {
-                            throw std::runtime_error("cannot obtain output descriptor");
-                        }
-                        decompress_rapidgzip(stream, fd,
-                                             options.threads, options.chunkSize);
-                    }
-                }
-            } else if (!decompress_libdeflate(archive, stream, output, testOnly)) {
-                decompress_zlib(archive, stream, output, testOnly);
-            }
-        } else {
-            throw std::runtime_error("unsupported compression method " + std::to_string(entry.method)
-                                     + ": " + entry.name);
-        }
-
-        if (output != nullptr) {
-            if (std::fflush(output) != 0 || std::fclose(output) != 0) {
-                output = nullptr;
-                throw std::runtime_error("failed to close output: " + temp.string());
-            }
+        output = open_temp_file(target, temp);
+        decode_entry(entry, m_path, archive, output, false, options);
+        if (std::fflush(output) != 0 || std::fclose(output) != 0) {
             output = nullptr;
-            apply_metadata(temp, entry.externalAttributes >> 16U, entry.mtime, false);
-            commit_file(temp, target, options.force);
+            throw std::runtime_error("failed to close output: " + temp.string());
         }
+        output = nullptr;
+        apply_metadata(temp, entry.externalAttributes >> 16U, entry.mtime, false);
+        commit_file(temp, target, options.force);
     } catch (...) {
         if (output != nullptr) {
             std::fclose(output);
-        }
-        if (nullFd >= 0) {
-            close_fd(nullFd);
         }
         if (!temp.empty()) {
             remove_quiet(temp);
         }
         throw;
     }
+#else
+    (void)destination;
+    const size_t slash = clean.rfind('/');
+    const std::string parent = slash == std::string::npos
+        ? std::string()
+        : clean.substr(0, slash);
+    const std::string base = slash == std::string::npos
+        ? clean
+        : clean.substr(slash + 1);
+    const uint32_t mode = entry.externalAttributes >> 16U;
+
+    ensure_directory(cache, directory ? clean : parent);
+    if (directory) {
+        ScopedFd dirFd(open_or_create_directory(cache.rootFd, clean, false));
+        apply_metadata_fd(dirFd.get(), mode, entry.mtime);
+        return;
+    }
+
+    ScopedFd parentFd(open_or_create_directory(cache.rootFd, parent, false));
+    struct stat existing {};
+    if (!options.force
+        && (::fstatat(parentFd.get(), base.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0)) {
+        throw std::runtime_error("output exists: " + clean + " (use -f)");
+    }
+
+    std::string tempName;
+    ScopedFd tempFd = create_temp_at(parentFd.get(), base, tempName);
+    FILE* output = ::fdopen(tempFd.get(), "wb");
+    if (output == nullptr) {
+        (void)::unlinkat(parentFd.get(), tempName.c_str(), 0);
+        throw_path_error("cannot open temporary file", tempName);
+    }
+    tempFd.release();
+    try {
+        decode_entry(entry, m_path, archive, output, false, options);
+        if (std::fflush(output) != 0) {
+            output = nullptr;
+            throw std::runtime_error("failed to flush output: " + tempName);
+        }
+        apply_metadata_fd(fileno(output), mode, entry.mtime);
+        if (std::fclose(output) != 0) {
+            output = nullptr;
+            throw std::runtime_error("failed to close output: " + tempName);
+        }
+        output = nullptr;
+        if (::renameat(parentFd.get(), tempName.c_str(),
+                       parentFd.get(), base.c_str()) != 0) {
+            throw_path_error("cannot commit output", base);
+        }
+        tempName.clear();
+    } catch (...) {
+        if (output != nullptr) {
+            std::fclose(output);
+        }
+        if (!tempName.empty()) {
+            (void)::unlinkat(parentFd.get(), tempName.c_str(), 0);
+        }
+        throw;
+    }
+#endif
 }
+
+namespace
+{
+uint64_t
+expansion_limit(uint64_t archiveSize)
+{
+    // DEFLATE cannot exceed roughly 1032:1, so 10000:1 leaves generous room for
+    // legitimate archives while rejecting classic zip bombs by a wide margin.
+    constexpr uint64_t RATIO = 10000;
+    if (archiveSize > (std::numeric_limits<uint64_t>::max() / RATIO)) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return archiveSize * RATIO;
+}
+}  // namespace
 
 void
 ZipReader::extract(const std::vector<std::string>& filters,
@@ -806,28 +1113,65 @@ ZipReader::extract(const std::vector<std::string>& filters,
                    bool testOnly)
 {
     ExtractCache cache;
+#if defined(_WIN32)
+    if (!testOnly) {
+        std::error_code createError;
+        fs::create_directories(destination, createError);
+    }
     std::error_code rootError;
     cache.root = fs::weakly_canonical(destination, rootError);
     if (rootError) {
         throw std::runtime_error("cannot resolve extraction directory: "
                                  + destination.string());
     }
+#else
+    ScopedFd rootFd;
+    if (!testOnly) {
+        std::error_code createError;
+        fs::create_directories(destination, createError);
+        const int fd = ::open(destination.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error("cannot open extraction directory '"
+                                     + destination.string() + "': "
+                                     + std::strerror(errno));
+        }
+        rootFd.reset(fd);
+        cache.rootFd = rootFd.get();
+    }
+#endif
 
     std::vector<const ZipEntry*> files;
+    uint64_t declaredTotal = 0;
     for (const auto& entry : m_entries) {
         if (!matches(entry, filters)) {
             continue;
         }
         if (entry.isDirectory) {
             extract_one(entry, nullptr, destination, options, testOnly, cache);
-        } else {
-            files.push_back(&entry);
+            continue;
         }
+        if (entry.uncompressedSize > (std::numeric_limits<uint64_t>::max() - declaredTotal)) {
+            throw std::runtime_error("archive declares an impossible uncompressed size");
+        }
+        declaredTotal += entry.uncompressedSize;
+        files.push_back(&entry);
     }
 
-    const size_t threads = options.threads == 0
-        ? std::max<size_t>(1, std::thread::hardware_concurrency())
-        : options.threads;
+    const uint64_t limit = expansion_limit(m_fileSize);
+    if (declaredTotal > limit) {
+        throw std::runtime_error("archive expands to " + std::to_string(declaredTotal)
+                                 + " bytes, above the safe limit of "
+                                 + std::to_string(limit)
+                                 + "; refusing a possible ZIP bomb");
+    }
+
+    const size_t threads = std::min<size_t>(
+        64,
+        options.threads == 0
+            ? std::max<size_t>(1, std::thread::hardware_concurrency())
+            : options.threads);
+    ReadOptions effective = options;
+    effective.threads = threads;
 
     bool concurrent = false;
     if (files.size() >= 2 && threads >= 4) {
@@ -842,7 +1186,7 @@ ZipReader::extract(const std::vector<std::string>& filters,
         FILE* archive = open_file(m_path, "rb");
         try {
             for (const auto* entry : files) {
-                extract_one(*entry, archive, destination, options, testOnly, cache);
+                extract_one(*entry, archive, destination, effective, testOnly, cache);
             }
         } catch (...) {
             std::fclose(archive);
@@ -854,7 +1198,7 @@ ZipReader::extract(const std::vector<std::string>& filters,
 
     const size_t jobs = std::min(files.size(), threads);
     const size_t perJob = std::max<size_t>(1, threads / jobs);
-    ReadOptions childOptions = options;
+    ReadOptions childOptions = effective;
     childOptions.threads = perJob;
 
     std::atomic<size_t> next{ 0 };

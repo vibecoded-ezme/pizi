@@ -67,6 +67,7 @@ ZipWriter::ZipWriter(const fs::path& path, const WriteOptions& options) :
     if (m_options.threads == 0) {
         m_options.threads = std::max<size_t>(1, std::thread::hardware_concurrency());
     }
+    m_options.threads = std::min<size_t>(64, std::max<size_t>(1, m_options.threads));
 
     std::error_code error;
     if (fs::exists(m_target, error)) {

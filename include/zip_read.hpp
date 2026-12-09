@@ -1,12 +1,13 @@
 // ZIP archive reader and extractor.
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include "common.hpp"
@@ -60,13 +61,17 @@ public:
     static bool matches(const ZipEntry& entry, const std::vector<std::string>& filters);
 
 private:
-    // Shared extraction state: canonical destination and a cache of directories
-    // that were already created, so sibling entries do not repeat syscalls.
+    // Shared extraction state: canonical destination (used on Windows and for
+    // path validation), an open destination directory for race-safe POSIX
+    // extraction, and a map of directories that are being created or ready.
     struct ExtractCache
     {
         fs::path root;
+        int rootFd{ -1 };
         std::mutex dirMutex;
-        std::unordered_set<std::string> createdDirs;
+        std::condition_variable dirCond;
+        // 0 = being created, 1 = ready, 2 = failed.
+        std::unordered_map<std::string, int> dirState;
     };
 
     struct Parsed
@@ -87,6 +92,10 @@ private:
                      const ReadOptions& options,
                      bool testOnly,
                      ExtractCache& cache);
+
+    // Create `clean` (relative to the destination) once, letting other workers
+    // wait until the directory is ready.
+    void ensure_directory(ExtractCache& cache, const std::string& clean);
 
     fs::path m_path;
     std::vector<ZipEntry> m_entries;

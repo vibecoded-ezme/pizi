@@ -284,6 +284,76 @@ def test_permissions(base):
     check(mode & 0o777 == 0o640, f"perms: mode preserved ({oct(mode)})")
 
 
+def test_zip_bomb(base):
+    archive = base / "bomb.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("bomb.bin", "tiny")
+    raw = bytearray(archive.read_bytes())
+    eocd = raw.rfind(b"PK\x05\x06")
+    central = int.from_bytes(raw[eocd + 16:eocd + 20], "little")
+    raw[central + 24:central + 28] = (0xFFFFFFFE).to_bytes(4, "little")
+    archive.write_bytes(raw)
+    result = run(["t", str(archive)])
+    check(result.returncode != 0 and "ZIP bomb" in result.stderr,
+          "zip bomb: rejected")
+
+    zeros = base / "zeros.zip"
+    with zipfile.ZipFile(zeros, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr("zeros.bin", b"\0" * (5 * 1024 * 1024))
+    result = run(["t", str(zeros)])
+    check(result.returncode == 0,
+          f"zip bomb: compressible archive accepted ({result.stderr.strip()})")
+
+
+def test_central_directory_validation(base):
+    archive = base / "cd-offset.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("a.txt", "hello")
+    raw = bytearray(archive.read_bytes())
+    eocd = raw.rfind(b"PK\x05\x06")
+    central = int.from_bytes(raw[eocd + 16:eocd + 20], "little")
+    raw[central + 42:central + 46] = central.to_bytes(4, "little")
+    archive.write_bytes(raw)
+    result = run(["l", str(archive)])
+    check(result.returncode != 0,
+          "central directory: local offset into directory rejected")
+
+
+def test_symlink_target_not_followed(base):
+    if os.name != "posix":
+        return
+    archive = base / "single.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("a.txt", "NEW")
+    out = base / "out-symlink-target"
+    outside = base / "outside-target"
+    out.mkdir()
+    outside.write_text("ORIGINAL")
+    os.symlink(outside, out / "a.txt")
+
+    result = run(["x", "-C", str(out), str(archive)])
+    check(result.returncode != 0, "symlink target: existing link rejected without -f")
+    check(outside.read_text() == "ORIGINAL", "symlink target: target untouched")
+
+    result = run(["x", "-f", "-C", str(out), str(archive)])
+    check(result.returncode == 0, "symlink target: forced extraction succeeds")
+    check(not (out / "a.txt").is_symlink(), "symlink target: link replaced")
+    check((out / "a.txt").read_text() == "NEW", "symlink target: content written")
+    check(outside.read_text() == "ORIGINAL", "symlink target: target still untouched")
+
+
+def test_directory_creation_failure(base):
+    archive = base / "manydir.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for i in range(50):
+            z.writestr(f"dir/f{i}.txt", "x" * 100)
+    out = base / "out-dir-failure"
+    out.mkdir()
+    (out / "dir").write_text("not a directory")
+    result = run(["x", "-f", "-p", "4", "-C", str(out), str(archive)], timeout=30)
+    check(result.returncode != 0, "directory failure: reported instead of hanging")
+
+
 def test_auto_method(base):
     root = base / "auto-source"
     root.mkdir()
@@ -394,6 +464,10 @@ def main():
         test_empty_archive(base)
         test_timestamps(base)
         test_permissions(base)
+        test_zip_bomb(base)
+        test_central_directory_validation(base)
+        test_symlink_target_not_followed(base)
+        test_directory_creation_failure(base)
         test_auto_method(base)
         test_setuid_stripped(base)
         test_symlink_parent_rejected(base)

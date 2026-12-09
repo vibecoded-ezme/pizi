@@ -148,18 +148,35 @@ archive (809 MiB) decodes with about 49 MiB RSS.
 - Output files are written to a temporary file in the destination directory and
   atomically committed with a rename. Temporary files are created with an
   exclusive create so an existing path or symlink cannot be followed.
+- On POSIX, extraction walks the destination component by component with
+  `openat(..., O_NOFOLLOW)`, so a symlink swapped in by another process cannot
+  redirect a write outside the destination. Directory entries and final files
+  are created with `mkdirat`/`openat`; the final rename stays inside the opened
+  parent directory. Windows keeps the canonical-path containment check.
+- Directory creation is synchronized per relative path: the first worker
+  creates the directory, and other workers wait until it is ready (or fail
+  together) instead of racing with `mkdir`.
 - Extraction rejects absolute paths, drive-letter and drive-relative paths,
   `..` components, NUL and other control characters, and (on Windows) reserved
   device names and trailing dots or spaces.
-- The resolved extraction path must remain within the destination directory,
-  which catches symlinked parent directories.
 - Restored permissions are masked to `0777`; setuid, setgid, and sticky bits
   from the archive are never applied.
 - ZIP64 sizes and offsets are validated with overflow-checked arithmetic while
-  parsing, and entry data must lie inside the archive.
+  parsing. Local headers must precede the central directory, entry data must
+  stay inside the archive and before the central directory, and the central
+  directory may not overlap the end record. Missing ZIP64 extra fields are
+  rejected rather than treated as 4 GiB values.
+- Independent-chunk metadata is validated while parsing: offsets must be
+  strictly increasing and inside the compressed data, otherwise the metadata is
+  ignored and the ordinary decoder is used.
 - The central directory is parsed incrementally with entry-count and metadata
   limits instead of being loaded into one attacker-sized buffer.
-- Independent-chunk size and chunk-count limits bound decompression buffers.
+- Independent-chunk decoding is capped at 128 MiB per chunk and 256 MiB of
+  in-flight output buffers, so crafted chunk tables cannot force huge
+  allocations.
+- Archives whose declared total uncompressed size exceeds 10000 times the
+  archive size are rejected as possible ZIP bombs. DEFLATE cannot exceed about
+  1032:1, so this leaves ample room for legitimate archives.
 - Decompression rejects entries that produce more bytes than declared.
 - CRC32 is verified for every file, including `t`.
 - Thread-creation failures join already-started workers instead of terminating

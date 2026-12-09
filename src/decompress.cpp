@@ -513,7 +513,8 @@ decompress_independent(const DeflateStream& stream,
                        bool testOnly,
                        size_t threads)
 {
-    constexpr uint64_t MAX_CHUNK_SIZE = 1ULL << 30;
+    constexpr uint64_t MAX_CHUNK_SIZE = 128ULL << 20;
+    constexpr uint64_t MAX_WINDOW_BYTES = 256ULL << 20;
     constexpr size_t MAX_CHUNKS = 1U << 20;
 
     if (!stream.independent || stream.chunkSize < 16384
@@ -541,7 +542,10 @@ decompress_independent(const DeflateStream& stream,
 
     const size_t nThreads = std::min<size_t>(
         std::max<size_t>(1, threads), chunks);
-    const size_t window = std::min<size_t>(chunks, nThreads * 2 + 2);
+    const size_t memoryWindow = static_cast<size_t>(
+        std::max<uint64_t>(2, MAX_WINDOW_BYTES / stream.chunkSize));
+    const size_t window = std::min<size_t>(
+        std::min<size_t>(chunks, nThreads * 2 + 2), memoryWindow);
     ParallelInflater inflater(nThreads, window);
 
     ChunkBytes buffer;
