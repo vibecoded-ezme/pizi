@@ -1,0 +1,139 @@
+# Design
+
+## Layers
+
+`pizi` is split so that the compression and decompression engines do not depend
+on the ZIP container.
+
+### Compression engine (`src/compress.cpp`)
+
+- Produces raw DEFLATE bitstreams, not gzip or BGZF.
+- A single chunk is compressed with libdeflate, the same backend as pbgz.
+  This covers empty entries and files no larger than the configured chunk.
+- Multi-chunk input uses zlib-ng's raw deflate API so every chunk can end at a
+  byte-aligned `Z_SYNC_FLUSH` point.
+- Every chunk is independent: no dictionary is carried across chunk
+  boundaries. This is the only compression mode.
+- CRC32 is computed with `libdeflate_crc32` while reading input.
+
+### Archive container (`src/zip_write.cpp`, `src/zip_read.cpp`)
+
+- Implements local file headers, data descriptors, central directory, ZIP64
+  end records, ZIP64 extra fields, UTF-8 flags, Unix external attributes, DOS
+  timestamps, and extended UTC timestamps.
+- Handles STORE and DEFLATE entries, directories, recursive input, entry
+  filters, tests, and safe extraction paths.
+
+### Decompression engine (`src/decompress.cpp`)
+
+- STORE entries are copied directly with CRC verification.
+- Small DEFLATE entries are decoded in memory with libdeflate.
+- Large ordinary DEFLATE entries use rapidgzip through a synthetic gzip
+  wrapper.
+- Independent entries with a chunk table use a bounded-memory,
+  parallel libdeflate decoder.
+
+## Independent chunks
+
+`pizi` only produces independent chunks, following the useful part of pigz
+`-i`:
+
+1. The input is split into `-b`-sized chunks (default 1 MiB).
+2. Each chunk is compressed with a fresh zlib-ng raw deflate state.
+3. Every chunk except the last ends with a byte-aligned empty stored block
+   (`Z_SYNC_FLUSH`); the last ends with `Z_FINISH`.
+4. The byte-aligned chunk outputs are concatenated into one standard DEFLATE
+   stream and one standard ZIP method 8 entry.
+
+There is no dictionary dependency between chunks. Every chunk is independently
+decompressible, and any standard DEFLATE decoder can read the assembled stream.
+The ratio cost is small on the benchmark corpus (about 0.3% versus the former
+dictionary mode); the benefit is that decompressors can start at every chunk
+boundary and avoid window reconstruction.
+
+### Chunk boundaries in the container
+
+Independent archives carry a private extra field `0x707A` in the central
+directory when a chunk table fits. It stores:
+
+- a version byte;
+- a flags byte (64-bit offsets);
+- the uncompressed chunk size;
+- the number of chunk boundaries;
+- the compressed offset after each non-final chunk.
+
+The field is not required for decompression. Standard tools ignore it. `pizi`
+uses it to split the raw stream exactly, then decodes each chunk with a
+standalone final empty block appended. This avoids block discovery and window
+reconstruction. If the field is absent or unusable, for example because the
+archive came from another tool, `pizi` falls back to rapidgzip.
+
+## Raw DEFLATE and rapidgzip
+
+ZIP method 8 stores raw DEFLATE, while rapidgzip consumes gzip streams. Rather
+than modify rapidgzip's block finder or duplicate its indexing logic, `pizi`
+introduces a tiny `rapidgzip::FileReader` (`GzipWrapperReader`) that presents a
+virtual gzip stream:
+
+```
+10-byte gzip header | raw entry data | 8-byte gzip footer
+```
+
+The footer contains the CRC32 and ISIZE from the ZIP central directory, so
+rapidgzip's built-in gzip checksum verification validates the actual archive
+CRC. The reader supports `read`, `seek`, `size`, `tell`, and cloning, and reads
+the underlying entry bytes with `pread` on POSIX (and a locked seek/read on
+Windows). No temporary file or full-entry copy is needed.
+
+## Decompression strategy
+
+For each DEFLATE entry:
+
+1. If the entry carries a valid independent-chunk table, use the
+   bounded-memory libdeflate pipeline.
+2. Otherwise, if the entry is small (≤ 256 MiB compressed and uncompressed),
+   decode it in one libdeflate call. This is also the fastest choice for one or
+   two threads.
+3. Otherwise, parse the central directory, locate the raw stream, and pass it
+   to `rapidgzip::ParallelGzipReader` through `GzipWrapperReader`.
+4. Verify uncompressed size and CRC32. Rapidgzip also verifies the synthetic
+   gzip footer; `pizi` recomputes CRC32 over decoded chunks as a second check.
+
+The independent pipeline uses a fixed window of chunks (`2 × threads + 2`), so
+peak memory is bounded by the window rather than the whole entry. A 4× Silesia
+archive (809 MiB) decodes with about 49 MiB RSS.
+
+## Thread management
+
+- `-p 0` (default) uses all hardware threads.
+- Compression processes one entry at a time with the requested number of
+  threads, except for groups of small files: when there are at least two files
+  up to 8 MiB each and at most 512 MiB total, files are compressed concurrently
+  into temporary files and then written in input order.
+- Extraction uses all threads for one large entry. When there are many small
+  entries and at least four threads, entries are extracted concurrently with a
+  per-entry thread budget so the total does not exceed `-p`.
+- No thread pool is shared between compression and extraction; each phase is
+  single-purpose.
+
+## Memory and safety
+
+- Output files are written to a temporary file in the destination directory and
+  atomically committed with a rename.
+- Extraction rejects absolute paths, drive-letter paths, `..` components, and
+  symlink entries.
+- ZIP64 sizes and offsets are validated while parsing.
+- Entries exceeding the declared uncompressed size are rejected.
+- CRC32 is verified for every file, including `t`.
+
+## musl allocator
+
+rapidgzip's parallel decoder and pizi's chunk pipeline allocate many small
+objects. musl's allocator can become a bottleneck at high thread counts.
+
+- `-DPIZI_MIMALLOC=ON` links mimalloc with a global `malloc`/`new` override.
+- `-DPIZI_MIMALLOC_SELECTIVE=ON` links mimalloc without global override and
+  uses it only for independent-chunk decompression buffers. Generic ZIP paths
+  keep the platform allocator.
+
+Both are off by default.
