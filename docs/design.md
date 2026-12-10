@@ -47,8 +47,8 @@ decision does not require a second archive pass for compressible data.
 
 ## Independent chunks
 
-`pizi` only produces independent chunks, following the useful part of pigz
-`-i`:
+`pizi` only produces independent chunks, following the useful part of pigz's
+independent-block mode:
 
 1. The input is split into `-b`-sized chunks (default 512 KiB).
 2. Each chunk is compressed with a fresh zlib-ng raw deflate state.
@@ -91,9 +91,10 @@ virtual gzip stream:
 10-byte gzip header | raw entry data | 8-byte gzip footer
 ```
 
-The footer contains the CRC32 and ISIZE from the ZIP central directory, so
-rapidgzip's built-in gzip checksum verification validates the actual archive
-CRC. The reader supports `read`, `seek`, `size`, `tell`, and cloning, and reads
+The footer contains the CRC32 and ISIZE from the ZIP central directory, so the
+footer size check validates the decoded length; the CRC32 is verified once by
+`pizi` with libdeflate (rapidgzip's own checksum pass is disabled). The reader
+supports `read`, `seek`, `size`, `tell`, and cloning, and reads
 the underlying entry bytes with `pread` on POSIX (and a locked seek/read on
 Windows). No temporary file or full-entry copy is needed.
 
@@ -111,8 +112,10 @@ For each DEFLATE entry:
    instead. If the allocation fails, extraction falls back to streaming.
 3. Otherwise, parse the central directory, locate the raw stream, and pass it
    to `rapidgzip::ParallelGzipReader` through `GzipWrapperReader`.
-4. Verify uncompressed size and CRC32. Rapidgzip also verifies the synthetic
-   gzip footer; `pizi` recomputes CRC32 over decoded chunks as a second check.
+4. Verify uncompressed size and CRC32 over the decoded chunks with libdeflate's
+   CRC32. rapidgzip's own checksum pass is disabled: it would duplicate that
+   work, and libdeflate's CRC32 is faster than the slicing-by-N checker
+   rapidgzip uses without ISA-L. rapidgzip still validates the footer size.
 
 The independent pipeline uses a fixed window of chunks (`2 × threads + 2`), so
 peak memory is bounded by the window rather than the whole entry. A 512 MiB
@@ -188,6 +191,8 @@ only chooses the count.
   across chunks, so the steady state does not allocate per chunk.  They also
   keep their size between chunks: resizing an already correctly sized buffer
   would value-initialise it, zeroing every decompressed byte a second time.
+  The compression pipeline reuses its input buffers the same way, and computes
+  the entry CRC once per chunk.
 - DOS timestamps are memoized (bounded cache) to avoid repeated `mktime` calls
   on archives with many entries.
 

@@ -1,6 +1,7 @@
 // Parallel raw DEFLATE compression engine.
 //
-// Every chunk is independently decompressible (pigz -i style).  A single chunk
+// Every chunk is independently decompressible, as in pigz's independent-block
+// mode.  A single chunk
 // is compressed with libdeflate, the same backend as pbgz.  Multi-chunk input
 // uses zlib-ng's raw deflate API so that each chunk can end at a byte-aligned
 // sync point and be assembled into one standard DEFLATE stream.

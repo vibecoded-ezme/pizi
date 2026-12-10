@@ -240,7 +240,10 @@ private:
                 auto& slot = m_slots[index];
                 compress_job(zs, slot.input, slot.last, slot.output);
                 std::lock_guard<std::mutex> lock(m_mutex);
-                slot.input.clear();
+                // Keep the input buffer's size: the caller swaps it back and
+                // read_chunk() resizes it to the same chunk size, which is a
+                // no-op.  Clearing it here would make that resize() zero-fill
+                // every chunk before fread() overwrites it.
                 slot.done = true;
                 m_done.notify_one();
             } catch (...) {
@@ -332,24 +335,14 @@ compress_deflate(FILE* input,
         return compress_libdeflate(input, inputSize, level, writer);
     }
 
-    struct Pending
-    {
-        std::vector<uint8_t> data;
-        uint32_t crc{ 0 };
-    };
-
-    auto readNext = [&](Pending& pending) -> bool {
+    auto readNext = [&](std::vector<uint8_t>& buffer) -> bool {
         size_t bytesRead = 0;
         bool eof = false;
-        read_chunk(input, chunkSize, pending.data, bytesRead, eof);
-        if (pending.data.empty() && eof) {
-            return false;
-        }
-        pending.crc = crc32_update(0, pending.data.data(), pending.data.size());
-        return true;
+        read_chunk(input, chunkSize, buffer, bytesRead, eof);
+        return !(buffer.empty() && eof);
     };
 
-    Pending pending;
+    std::vector<uint8_t> pending;
     if (!readNext(pending)) {
         // Unknown-size empty input: emit an empty final DEFLATE block.
         std::vector<uint8_t> empty;
@@ -362,12 +355,11 @@ compress_deflate(FILE* input,
         return { 0, writer.count, 0, {} };
     }
 
-    Pending next;
+    std::vector<uint8_t> next;
     bool haveNext = readNext(next);
 
     auto advance = [&]() {
-        pending.data.swap(next.data);
-        pending.crc = next.crc;
+        pending.swap(next);
     };
 
     if (nThreads == 1) {
@@ -380,11 +372,11 @@ compress_deflate(FILE* input,
         try {
             for (;;) {
                 const bool last = !haveNext;
-                compress_job(zs, pending.data, last, compressed);
+                compress_job(zs, pending, last, compressed);
                 writer.write(compressed.data(), compressed.size());
                 chunkOffsets.push_back(writer.count);
-                totalCrc = crc32_update(totalCrc, pending.data.data(), pending.data.size());
-                totalUncompressed += pending.data.size();
+                totalCrc = crc32_update(totalCrc, pending.data(), pending.size());
+                totalUncompressed += pending.size();
                 if (last) {
                     break;
                 }
@@ -410,11 +402,11 @@ compress_deflate(FILE* input,
     uint64_t writeIndex = 0;
     std::vector<uint64_t> chunkOffsets;
 
-    auto submit = [&](Pending& item, bool last) {
+    auto submit = [&](std::vector<uint8_t>& item, bool last) {
         const size_t slot = static_cast<size_t>(submitIndex % window);
-        totalCrc = crc32_update(totalCrc, item.data.data(), item.data.size());
-        totalUncompressed += item.data.size();
-        pipeline.submit(slot, item.data, last);
+        totalCrc = crc32_update(totalCrc, item.data(), item.size());
+        totalUncompressed += item.size();
+        pipeline.submit(slot, item, last);
         ++submitIndex;
     };
 

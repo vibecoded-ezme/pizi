@@ -179,10 +179,6 @@ parse_options(int argc, char** argv, Options& options)
             }
             continue;
         }
-        if (!endOfOptions && (arg == "-i" || arg == "--independent")) {
-            // Accepted for compatibility; independent chunks are always used.
-            continue;
-        }
         if (!endOfOptions && (arg == "-v" || arg == "--verbose")) {
             options.verbose = true;
             continue;

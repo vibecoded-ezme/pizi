@@ -86,9 +86,8 @@ Options:
 decompression alike.  `pizi --cpus` shows what was detected; an explicit
 `-p N` always uses exactly `N` workers.
 
-Independent chunks are always used; `-i` is accepted as a no-op for
-compatibility. `pizi x archive.zip path...` extracts only the matching entry or
-directory prefix. `pizi t` decodes everything and verifies sizes and CRC32
+`pizi x archive.zip path...` extracts only the matching entry or directory
+prefix. `pizi t` decodes everything and verifies sizes and CRC32
 without writing files.
 
 `-m auto` stores an entry whenever DEFLATE would not make it smaller, and the

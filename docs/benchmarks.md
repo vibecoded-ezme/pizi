@@ -223,6 +223,12 @@ alternating runs:
 
 ISA-L improves the rapidgzip fallback by 21% at six threads and 15% at twelve.
 
+These numbers predate one change: `pizi` now skips rapidgzip's internal
+checksum pass and verifies the entry once with libdeflate's CRC32 instead
+(rapidgzip still checks the footer size). On the same input, removing the
+duplicate pass is worth 2-6% with ISA-L and 7-8% without it, so the generic-ZIP
+numbers above are conservative and ISA-L's remaining benefit is smaller.
+
 ## Allocator: mimalloc
 
 Selective mimalloc is the default allocator since 0.2.1. Two modes are

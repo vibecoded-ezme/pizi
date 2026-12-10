@@ -757,6 +757,11 @@ decompress_rapidgzip(const DeflateStream& stream,
     rapidgzip::ParallelGzipReader<rapidgzip::ChunkData> gzip(
         std::move(reader), threads, chunkSize);
     gzip.setKeepIndex(false);
+    // Every decoded byte is verified against the ZIP entry CRC below with
+    // libdeflate's CRC32, which is faster than the checksum pass rapidgzip
+    // would otherwise run (slicing-by-N without ISA-L, ISA-L's CRC with it).
+    // Skipping the duplicate pass saves one read of the decoded data.
+    gzip.setCRC32Enabled(false);
 
     uint64_t total = 0;
     uint32_t crc = 0;
