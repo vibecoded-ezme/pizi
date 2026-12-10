@@ -239,7 +239,7 @@ def main():
     parser.add_argument("--corpus", required=True)
     parser.add_argument("--outdir", default=None)
     parser.add_argument("--threads", type=int, default=12)
-    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--pbgz", default=None,
                         help="optional pbgz binary for a gzip/BGZF reference")
     args = parser.parse_args()

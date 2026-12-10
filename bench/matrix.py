@@ -93,7 +93,7 @@ def main():
     parser.add_argument("--pizi", default="build/pizi")
     parser.add_argument("--corpus", required=True)
     parser.add_argument("--outdir", default=None)
-    parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--levels", default="1,6,9")
     parser.add_argument("--threads", default="1,6,12")
     parser.add_argument("--scale-threads", default="1,2,4,6,8,12")
@@ -136,7 +136,7 @@ def main():
                 "7-Zip", ["7z", "a", "-tzip", f"-mx={level}", "-mmt=on",
                           str(work / f"7z-{level}.zip"), str(corpus)],
                 str(work / f"7z-{level}.zip"), size,
-                1 if level >= 9 else args.repeats)
+                args.repeats)
         for thread in threads:
             results["compression"][f"pizi-{level}-{thread}"] = compression_row(
                 "pizi", [pizi, "a", "-f", f"-{level}", "-p", str(thread),
