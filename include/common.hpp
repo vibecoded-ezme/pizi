@@ -208,6 +208,9 @@ FileInfo file_info(const fs::path& path);
 
 std::string path_to_utf8(const fs::path& path);
 
+// Replace control characters so an archived name cannot corrupt a terminal.
+std::string printable_name(const std::string& name);
+
 // Convert a Unix timestamp to a DOS date/time pair.
 void dos_datetime(int64_t mtime, uint16_t& dosDate, uint16_t& dosTime);
 

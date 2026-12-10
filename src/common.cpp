@@ -88,6 +88,17 @@ path_to_utf8(const fs::path& path)
 #endif
 }
 
+std::string
+printable_name(const std::string& name)
+{
+    std::string result;
+    result.reserve(name.size());
+    for (unsigned char c : name) {
+        result.push_back((c < 0x20 || c == 0x7F) ? '?' : static_cast<char>(c));
+    }
+    return result;
+}
+
 void
 dos_datetime(int64_t mtime, uint16_t& dosDate, uint16_t& dosTime)
 {

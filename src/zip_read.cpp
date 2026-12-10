@@ -1112,11 +1112,15 @@ ZipReader::extract_one(const ZipEntry& entry,
     bool directory = false;
     const std::string clean = sanitize_entry_name(entry.name, directory);
     directory = directory || entry.isDirectory;
+    const std::string displayName = options.verbose ? printable_name(clean) : std::string();
 
     if (directory && testOnly) {
         return;
     }
     if (testOnly) {
+        if (options.verbose) {
+            std::fprintf(stderr, "    testing: %s\n", displayName.c_str());
+        }
         decode_entry(entry, m_path, archive, nullptr, true, options);
         return;
     }
@@ -1139,6 +1143,9 @@ ZipReader::extract_one(const ZipEntry& entry,
     if (directory) {
         ensure_directory(cache, clean);
         apply_metadata(target, entry.externalAttributes >> 16U, entry.mtime, true);
+        if (options.verbose) {
+            std::fprintf(stderr, "   creating: %s/\n", displayName.c_str());
+        }
         return;
     }
 
@@ -1166,6 +1173,11 @@ ZipReader::extract_one(const ZipEntry& entry,
         ensure_handle_within_root(
             reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(output))),
             cache.root, entry.name);
+        if (options.verbose) {
+            std::fprintf(stderr, "%s: %s\n",
+                         entry.method == 0 ? " extracting" : "  inflating",
+                         displayName.c_str());
+        }
         decode_entry(entry, m_path, archive, output, false, options);
         if (std::fflush(output) != 0) {
             output = nullptr;
@@ -1204,6 +1216,9 @@ ZipReader::extract_one(const ZipEntry& entry,
     if (directory) {
         ScopedFd dirFd(open_or_create_directory(cache.rootFd, clean, false));
         apply_metadata_fd(dirFd.get(), mode, entry.mtime);
+        if (options.verbose) {
+            std::fprintf(stderr, "   creating: %s/\n", displayName.c_str());
+        }
         return;
     }
 
@@ -1223,6 +1238,11 @@ ZipReader::extract_one(const ZipEntry& entry,
     }
     tempFd.release();
     try {
+        if (options.verbose) {
+            std::fprintf(stderr, "%s: %s\n",
+                         entry.method == 0 ? " extracting" : "  inflating",
+                         displayName.c_str());
+        }
         decode_entry(entry, m_path, archive, output, false, options);
         if (std::fflush(output) != 0) {
             output = nullptr;

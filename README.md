@@ -62,6 +62,10 @@ pizi x archive.zip
 # Extract into a directory
 pizi x -C out archive.zip
 
+# Show each entry as it is processed
+pizi x -v archive.zip
+pizi t -v archive.zip
+
 # List contents
 pizi l archive.zip
 
@@ -78,7 +82,7 @@ Options:
 -m METHOD      Compression method: store, deflate, auto (default auto)
 -C DIR         Extraction directory (default .)
 -f             Overwrite existing files
--v             Verbose output
+-v, --verbose  Per-entry progress for a, x, and t
 --cpus         Print detected CPU topology and exit
 -h, --help     Help
 -V, --version  Version
@@ -90,7 +94,11 @@ decompression alike.  `pizi --cpus` shows what was detected; an explicit
 
 `pizi x archive.zip path...` extracts only the matching entry or directory
 prefix. `pizi t` decodes everything and verifies sizes and CRC32
-without writing files.
+without writing files. `-v`/`--verbose` prints one line per entry, so a large
+archive shows progress instead of staying silent. `pizi l` uses the same column
+order as `unzip -v`: length, method, compressed size, ratio, date, time, CRC-32,
+and name. It also reports the independent-chunk size, if the archive uses
+`pizi`'s chunk table (for example `independent chunks: 512 KiB (5 entries)`).
 
 `-m auto` stores an entry whenever DEFLATE would not make it smaller, and the
 same decision applies to large streamed entries and small concurrently

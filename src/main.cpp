@@ -57,7 +57,7 @@ print_usage()
         "Commands:\n"
         "  a, add      Create an archive\n"
         "  x, extract  Extract entries (current directory by default)\n"
-        "  l, list     List entries\n"
+        "  l, list     List entries and chunk information\n"
         "  t, test     Test archive integrity\n"
         "\n"
         "Options:\n"
@@ -67,7 +67,7 @@ print_usage()
         "  -m METHOD      Compression method: store, deflate, auto (default auto)\n"
         "  -C DIR         Extraction directory (default .)\n"
         "  -f             Overwrite existing files\n"
-        "  -v             Verbose output\n"
+        "  -v, --verbose  Per-entry progress for a, x, and t\n"
         "  --cpus         Print detected CPU topology and exit\n"
         "  -h, --help     Show this help\n"
         "  -V, --version  Show version\n"
@@ -235,28 +235,47 @@ parse_options(int argc, char** argv, Options& options)
 }
 
 std::string
-printable_name(const std::string& name)
+format_size(uint64_t bytes)
 {
-    std::string result;
-    result.reserve(name.size());
-    for (unsigned char c : name) {
-        result.push_back((c < 0x20 || c == 0x7F) ? '?' : static_cast<char>(c));
+    if ((bytes >= (1ULL << 20)) && (bytes % (1ULL << 20)) == 0) {
+        return std::to_string(bytes >> 20) + " MiB";
     }
-    return result;
+    if ((bytes >= 1024) && (bytes % 1024) == 0) {
+        return std::to_string(bytes >> 10) + " KiB";
+    }
+    return std::to_string(bytes) + " B";
 }
 
 void
 list_archive(const pizi::ZipReader& reader, const std::vector<std::string>& filters)
 {
-    std::printf("  Length      Date    Time    Method  CRC-32           Name\n");
+    // Column order follows `unzip -v`: Length, Method, Size, Cmpr, Date, Time,
+    // CRC-32, Name.
+    std::printf("%8s  %-7s  %7s  %4s  %-10s  %-8s  %-8s  %s\n",
+                "Length", "Method", "Size", "Cmpr", "Date", "Time",
+                "CRC-32", "Name");
+    std::printf("%8s  %-7s  %7s  %4s  %-10s  %-8s  %-8s  %s\n",
+                "--------", "-------", "-------", "----", "----------",
+                "--------", "--------", "----");
+    uint64_t count = 0;
     uint64_t totalUncompressed = 0;
     uint64_t totalCompressed = 0;
+    uint64_t independentEntries = 0;
+    std::vector<uint64_t> chunkSizes;
     for (const auto& entry : reader.entries()) {
         if (!pizi::ZipReader::matches(entry, filters)) {
             continue;
         }
+        ++count;
         totalUncompressed += entry.uncompressedSize;
         totalCompressed += entry.compressedSize;
+        if (entry.independent && entry.chunkSize != 0) {
+            ++independentEntries;
+            if (std::find(chunkSizes.begin(), chunkSizes.end(), entry.chunkSize)
+                == chunkSizes.end()) {
+                chunkSizes.push_back(entry.chunkSize);
+            }
+        }
         std::tm tm{};
         const auto value = static_cast<std::time_t>(entry.mtime);
 #if defined(_WIN32)
@@ -268,18 +287,47 @@ list_archive(const pizi::ZipReader& reader, const std::vector<std::string>& filt
         char time[16];
         std::strftime(date, sizeof(date), "%Y-%m-%d", &tm);
         std::strftime(time, sizeof(time), "%H:%M:%S", &tm);
-        const char* method = entry.method == 0 ? "Store" : (entry.method == 8 ? "Defl" : "????");
+        const char* method = entry.method == 0
+            ? "Stored"
+            : (entry.method == 8 ? "Deflate" : "????");
+        int64_t percent = 0;
+        if (entry.uncompressedSize != 0) {
+            const double ratio = 100.0 * (1.0
+                - static_cast<double>(entry.compressedSize)
+                    / static_cast<double>(entry.uncompressedSize));
+            percent = static_cast<int64_t>(ratio >= 0.0 ? ratio + 0.5 : ratio - 0.5);
+        }
         const bool slash = !entry.name.empty() && entry.name.back() == '/';
-        const std::string displayName = printable_name(entry.name);
-        std::printf("%10llu  %s  %s  %-6s  %08x  %s%s\n",
+        const std::string displayName = pizi::printable_name(entry.name);
+        std::printf("%8llu  %-7s  %7llu  %3lld%%  %-10s  %-8s  %08x  %s%s\n",
                     static_cast<unsigned long long>(entry.uncompressedSize),
-                    date, time, method, entry.crc, displayName.c_str(),
+                    method,
+                    static_cast<unsigned long long>(entry.compressedSize),
+                    static_cast<long long>(percent),
+                    date, time, entry.crc, displayName.c_str(),
                     (entry.isDirectory && !slash) ? "/" : "");
     }
-    std::printf("%llu entries, %llu -> %llu bytes\n",
-                static_cast<unsigned long long>(reader.entries().size()),
+    std::printf("%llu %s, %llu -> %llu bytes\n",
+                static_cast<unsigned long long>(count),
+                count == 1 ? "entry" : "entries",
                 static_cast<unsigned long long>(totalUncompressed),
                 static_cast<unsigned long long>(totalCompressed));
+    if (chunkSizes.empty()) {
+        std::printf("independent chunks: none\n");
+    } else {
+        std::sort(chunkSizes.begin(), chunkSizes.end());
+        std::string sizes;
+        for (size_t i = 0; i < chunkSizes.size(); ++i) {
+            if (i != 0) {
+                sizes += ", ";
+            }
+            sizes += format_size(chunkSizes[i]);
+        }
+        std::printf("independent chunks: %s (%llu %s)\n",
+                    sizes.c_str(),
+                    static_cast<unsigned long long>(independentEntries),
+                    independentEntries == 1 ? "entry" : "entries");
+    }
 }
 
 }  // namespace
