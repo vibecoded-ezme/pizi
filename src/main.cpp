@@ -63,7 +63,7 @@ print_usage()
         "Options:\n"
         "  -0 .. -9       Compression level (0 = store, 1..9 = deflate)\n"
         "  -p N           Worker threads (0 = auto, default)\n"
-        "  -b N           Chunk size in KiB for parallel DEFLATE (default 1024)\n"
+        "  -b N           Chunk size in KiB for parallel DEFLATE (default 512)\n"
         "  -m METHOD      Compression method: store, deflate, auto (default auto)\n"
         "  -C DIR         Extraction directory (default .)\n"
         "  -f             Overwrite existing files\n"

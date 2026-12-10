@@ -7,6 +7,7 @@
 #include <thread>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
 
@@ -56,7 +57,9 @@ chunk_size_for(uint64_t entrySize, uint64_t requested)
     const uint64_t maxChunks = entrySize >= ZIP64_THRESHOLD
         ? MAX_WIDE_CHUNKS
         : MAX_NARROW_CHUNKS;
-    const uint64_t minimum = (entrySize + maxChunks - 1) / maxChunks;
+    // Round up without `entrySize + maxChunks - 1`, which can overflow.
+    const uint64_t minimum = entrySize / maxChunks
+        + ((entrySize % maxChunks) != 0 ? 1 : 0);
     return std::max(requested, minimum);
 }
 
@@ -416,16 +419,17 @@ ZipWriter::write_precompressed(const PendingEntry& pending, const Precompressed&
 
     FILE* source = open_file(store ? pending.path : data.temp, "rb");
     try {
-        std::vector<uint8_t> buffer(1U << 20);
+        constexpr size_t BUFFER_SIZE = 1U << 20;
+        std::unique_ptr<uint8_t[]> buffer(new uint8_t[BUFFER_SIZE]);
         uint64_t remaining = entry.compressedSize;
         uint32_t crc = 0;
         while (remaining > 0) {
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(remaining, buffer.size()));
-            read_exact(source, buffer.data(), n);
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(remaining, BUFFER_SIZE));
+            read_exact(source, buffer.get(), n);
             if (store) {
-                crc = crc32_update(crc, buffer.data(), n);
+                crc = crc32_update(crc, buffer.get(), n);
             }
-            write_all(m_file, buffer.data(), n);
+            write_all(m_file, buffer.get(), n);
             m_offset += n;
             remaining -= n;
         }
@@ -591,21 +595,23 @@ ZipWriter::add_file(const fs::path& path, const std::string& name, const FileInf
         write_all(m_file, extra.data(), extra.size());
         m_offset += extra.size();
 
+        constexpr size_t BUFFER_SIZE = 1U << 20;
+        std::unique_ptr<uint8_t[]> buffer;
         if (store) {
-            std::vector<uint8_t> buffer(1U << 20);
+            buffer.reset(new uint8_t[BUFFER_SIZE]);
             uint32_t crc = 0;
             uint64_t total = 0;
             for (;;) {
-                const size_t n = std::fread(buffer.data(), 1, buffer.size(), input);
+                const size_t n = std::fread(buffer.get(), 1, BUFFER_SIZE, input);
                 if (n == 0) {
                     if (std::ferror(input)) {
                         throw std::runtime_error("read error: " + path.string());
                     }
                     break;
                 }
-                crc = crc32_update(crc, buffer.data(), n);
+                crc = crc32_update(crc, buffer.get(), n);
                 total += n;
-                write_all(m_file, buffer.data(), n);
+                write_all(m_file, buffer.get(), n);
                 m_offset += n;
             }
             if (total != entry.uncompressedSize) {
@@ -639,20 +645,20 @@ ZipWriter::add_file(const fs::path& path, const std::string& name, const FileInf
                 if (file_seek(m_file, payloadOffset) != 0) {
                     throw std::runtime_error("cannot seek output: " + path.string());
                 }
-                std::vector<uint8_t> buffer(1U << 20);
+                buffer.reset(new uint8_t[BUFFER_SIZE]);
                 uint32_t crc = 0;
                 uint64_t total = 0;
                 for (;;) {
-                    const size_t n = std::fread(buffer.data(), 1, buffer.size(), input);
+                    const size_t n = std::fread(buffer.get(), 1, BUFFER_SIZE, input);
                     if (n == 0) {
                         if (std::ferror(input)) {
                             throw std::runtime_error("read error: " + path.string());
                         }
                         break;
                     }
-                    crc = crc32_update(crc, buffer.data(), n);
+                    crc = crc32_update(crc, buffer.get(), n);
                     total += n;
-                    write_all(m_file, buffer.data(), n);
+                    write_all(m_file, buffer.get(), n);
                 }
                 if ((total != result.uncompressedSize) || (crc != result.crc)) {
                     throw std::runtime_error("input changed while reading: " + path.string());

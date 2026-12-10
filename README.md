@@ -32,10 +32,12 @@ The project is intentionally split into independent layers:
 ## Build
 
 ```bash
-./build.sh
+make
 ```
 
-The binary is `build/pizi`. See [docs/build.md](docs/build.md) for install,
+The binary is `build/pizi`. `make STATIC=1` produces a fully static executable
+(no libstdc++/libc++ DLL dependencies on Windows). `make help` lists the
+available targets and variables. See [docs/build.md](docs/build.md) for install,
 sanitizers, musl, Windows cross-builds, and dependency pinning. See
 [docs/design.md](docs/design.md) for the engine/container separation and
 parallel decompression details.

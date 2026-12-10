@@ -12,6 +12,9 @@
 
 #include <libdeflate.h>
 
+// ZIP64 offsets, sizes and the decoders assume a 64-bit address space.
+static_assert(sizeof(std::size_t) >= 8, "pizi requires a 64-bit size_t");
+
 namespace pizi
 {
 namespace fs = std::filesystem;

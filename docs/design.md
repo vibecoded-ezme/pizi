@@ -113,8 +113,9 @@ For each DEFLATE entry:
 3. Otherwise, parse the central directory, locate the raw stream, and pass it
    to `rapidgzip::ParallelGzipReader` through `GzipWrapperReader`.
 4. Verify uncompressed size and CRC32 over the decoded chunks with libdeflate's
-   CRC32. rapidgzip's own checksum pass is disabled: it would duplicate that
-   work, and libdeflate's CRC32 is faster than the slicing-by-N checker
+   CRC32, in the same traversal that writes the decoded buffers. rapidgzip's
+   own checksum pass is disabled: it would duplicate that work, and
+   libdeflate's CRC32 is faster than the slicing-by-N checker
    rapidgzip uses without ISA-L. rapidgzip still validates the footer size.
 
 The independent pipeline uses a fixed window of chunks (`2 × threads + 2`), so
@@ -191,21 +192,29 @@ only chooses the count.
   across chunks, so the steady state does not allocate per chunk.  They also
   keep their size between chunks: resizing an already correctly sized buffer
   would value-initialise it, zeroing every decompressed byte a second time.
-  The compression pipeline reuses its input buffers the same way, and computes
-  the entry CRC once per chunk.
+  The compression pipeline reuses its buffers the same way: input buffers keep
+  their chunk-sized allocation and carry the valid length separately, and
+  output buffers only grow, so no chunk is zero-filled before it is
+  overwritten. The entry CRC is computed once per chunk.
 - DOS timestamps are memoized (bounded cache) to avoid repeated `mktime` calls
   on archives with many entries.
 
 ## Memory and safety
 
 - Output files are written to a temporary file in the destination directory and
-  atomically committed with a rename. Temporary files are created with an
+  committed atomically: `rename` when replacing, and a hard link followed by an
+  unlink when not, so a target created concurrently is never clobbered. Windows
+  uses `MoveFileEx` for the same guarantee. Temporary files are created with an
   exclusive create so an existing path or symlink cannot be followed.
 - On POSIX, extraction walks the destination component by component with
   `openat(..., O_NOFOLLOW)`, so a symlink swapped in by another process cannot
   redirect a write outside the destination. Directory entries and final files
-  are created with `mkdirat`/`openat`; the final rename stays inside the opened
-  parent directory. Windows keeps the canonical-path containment check.
+  are created with `mkdirat`/`openat`; the final commit stays inside the opened
+  parent directory. On Windows the destination is resolved with
+  `weakly_canonical`, any existing reparse point (symlink, junction, mount
+  point) in the entry path is rejected, and the opened temp file's final path
+  is checked with `GetFinalPathNameByHandle`, so writes go through a verified
+  handle rather than a re-resolved path.
 - Directory creation is synchronized per relative path: the first worker
   creates the directory, and other workers wait until it is ready (or fail
   together) instead of racing with `mkdir`.
@@ -227,6 +236,8 @@ only chooses the count.
 - Independent-chunk decoding is capped at 128 MiB per chunk and 256 MiB of
   in-flight output buffers, so crafted chunk tables cannot force huge
   allocations.
+- rapidgzip's chunk size is reduced when `threads × chunk` would exceed a
+  256 MiB working-set budget, so a large `-b` or `-p` cannot balloon memory.
 - Archives whose declared total uncompressed size exceeds 10000 times the
   archive size are rejected as possible ZIP bombs. DEFLATE cannot exceed about
   1032:1, so this leaves ample room for legitimate archives.

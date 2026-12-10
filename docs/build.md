@@ -13,23 +13,28 @@
 ```bash
 git clone <repo>
 cd pizi
-./build.sh
+make
 ```
 
-The binary is `build/pizi`. Or use CMake directly:
+The binary is `build/pizi`. The `Makefile` is a thin wrapper around CMake; it
+runs `cmake -S . -B build` and then `cmake --build build`. Or use CMake
+directly:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-`PIZI_BUILD_DIR` selects the build directory used by `build.sh` (default
-`build`).
+`BUILD_DIR` selects the build directory (default `build`), `BUILD_TYPE` the
+configuration (default `Release`), and `JOBS` the parallelism. Every option
+below can be passed to `make` as a variable, for example
+`make ISAL=0 MIMALLOC=1`, or through `CMAKE_FLAGS_EXTRA`. `make help` lists the
+targets and the current variable values.
 
 ## Install
 
 ```bash
-PREFIX=$HOME/.local PIZI_INSTALL=ON ./build.sh
+make install PREFIX=$HOME/.local
 # or, after a normal build:
 cmake --install build --prefix /usr/local --component pizi
 ```
@@ -61,8 +66,15 @@ libraries. `PREFIX` defaults to the CMake install prefix (`/usr/local`).
   override and use it only for independent-chunk decompression buffers. Generic
   ZIP paths keep the platform allocator. Disable it with
   `-DPIZI_MIMALLOC_SELECTIVE=OFF` to build without mimalloc.
-- `PIZI_PIE=ON|OFF` (default ON): build a PIE. Disable it for fully static musl
-  builds, where the fetched static dependencies are not built as PIC.
+- `PIZI_STATIC=ON` (default OFF, `make STATIC=1`): link a fully static
+  executable where supported. On Windows this removes the
+  libstdc++/libc++/libgcc DLL dependencies; on POSIX it adds `-static -no-pie`
+  and disables PIE automatically. macOS does not support fully static
+  executables and falls back to dynamic linking with a warning. Static builds
+  cannot be combined with the sanitizers.
+- `PIZI_PIE=ON|OFF` (default ON): build a PIE. Ignored automatically when
+  `PIZI_STATIC` is enabled on POSIX, where a static PIE is not required and the
+  fetched static dependencies are not built as PIC.
 - `PIZI_PGO=generate|use` and `PIZI_PGO_DIR`: two-stage PGO for zlib-ng.
   Requires GCC.
 - `PIZI_BUILD_TESTS=ON|OFF` (default ON): register the Python integration test
@@ -91,6 +103,8 @@ with `-DPIZI_WITH_ISAL=OFF` or prevent fetching with
 ## Tests
 
 ```bash
+make test
+# or:
 ctest --test-dir build --output-on-failure
 ```
 
@@ -106,9 +120,12 @@ also checks `unzip -t` and `7z t` when those tools are installed.
 ### MinGW-w64 (GCC)
 
 ```bash
+make TOOLCHAIN=cmake/mingw-w64.cmake STATIC=1 ISAL=0 BUILD_DIR=build-win
+# or with CMake directly:
 cmake -S . -B build-win \
   -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake \
   -DCMAKE_BUILD_TYPE=Release \
+  -DPIZI_STATIC=ON \
   -DPIZI_WITH_ISAL=OFF
 cmake --build build-win -j
 ```
@@ -121,9 +138,12 @@ needs no MinGW DLLs. ISA-L is disabled in this example. Override
 ### llvm-mingw (Clang)
 
 ```bash
+make TOOLCHAIN=cmake/mingw-clang.cmake STATIC=1 ISAL=0 BUILD_DIR=build-win-clang
+# or with CMake directly:
 cmake -S . -B build-win-clang \
   -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-clang.cmake \
   -DCMAKE_BUILD_TYPE=Release \
+  -DPIZI_STATIC=ON \
   -DPIZI_WITH_ISAL=OFF
 cmake --build build-win-clang -j
 ```
@@ -136,11 +156,13 @@ not installed at `/opt/llvm-mingw`. llvm-mingw is the supported Clang path.
 
 ```bash
 CC=x86_64-linux-musl-gcc CXX=x86_64-linux-musl-g++ \
+  make STATIC=1 ISAL=0 BUILD_DIR=build-musl
+# or with CMake directly:
+CC=x86_64-linux-musl-gcc CXX=x86_64-linux-musl-g++ \
   cmake -S . -B build-musl \
   -DCMAKE_BUILD_TYPE=Release \
   -DPIZI_WITH_ISAL=OFF \
-  -DPIZI_PIE=OFF \
-  -DCMAKE_EXE_LINKER_FLAGS=-static
+  -DPIZI_STATIC=ON
 cmake --build build-musl -j
 ```
 

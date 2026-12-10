@@ -6,6 +6,7 @@
 #include <deque>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -44,17 +45,27 @@ struct CountingWriter
     }
 };
 
-void
-read_chunk(FILE* input, size_t chunkSize, std::vector<uint8_t>& buffer,
-           size_t& bytesRead, bool& eof)
+// A chunk buffer keeps its allocation size (`data.size()`) and carries the
+// number of valid bytes separately.  Keeping the vector at its high-water mark
+// avoids resize(), which value-initialises new elements: shrinking and growing
+// a chunk buffer would zero-fill it on every chunk.
+struct ChunkBuffer
 {
-    buffer.resize(chunkSize);
-    bytesRead = std::fread(buffer.data(), 1, chunkSize, input);
-    if ((bytesRead == 0) && std::ferror(input)) {
+    std::vector<uint8_t> data;
+    size_t size{ 0 };
+};
+
+void
+read_chunk(FILE* input, size_t chunkSize, ChunkBuffer& buffer, bool& eof)
+{
+    if (buffer.data.size() != chunkSize) {
+        buffer.data.resize(chunkSize);
+    }
+    buffer.size = std::fread(buffer.data.data(), 1, chunkSize, input);
+    if ((buffer.size == 0) && std::ferror(input)) {
         throw std::runtime_error("read error");
     }
-    eof = bytesRead < chunkSize && std::feof(input) != 0;
-    buffer.resize(bytesRead);
+    eof = (buffer.size < chunkSize) && (std::feof(input) != 0);
 }
 
 void
@@ -71,21 +82,27 @@ init_raw_deflate(z_stream& zs, int level)
 // empty stored block (Z_SYNC_FLUSH); the final chunk ends with Z_FINISH.
 void
 compress_job(z_stream& zs,
-             const std::vector<uint8_t>& input,
+             const ChunkBuffer& input,
              bool last,
-             std::vector<uint8_t>& output)
+             ChunkBuffer& output)
 {
     if (deflateReset(&zs) != Z_OK) {
         throw std::runtime_error("deflateReset failed");
     }
 
-    const uLong bound = deflateBound(&zs, static_cast<uLong>(input.size()));
-    output.resize(std::max<size_t>(static_cast<size_t>(bound) + 64, 64));
+    const uLong bound = deflateBound(&zs, static_cast<uLong>(input.size));
+    const size_t needed = std::max<size_t>(static_cast<size_t>(bound) + 64, 64);
+    // Grow only.  resize() value-initialises the new tail, so shrinking the
+    // buffer between chunks and growing it again would zero-fill every chunk
+    // before deflate() overwrites it.
+    if (output.data.size() < needed) {
+        output.data.resize(needed);
+    }
 
-    zs.next_in = const_cast<Bytef*>(input.data());
-    zs.avail_in = static_cast<uInt>(input.size());
-    zs.next_out = output.data();
-    zs.avail_out = static_cast<uInt>(output.size());
+    zs.next_in = const_cast<Bytef*>(input.data.data());
+    zs.avail_in = static_cast<uInt>(input.size);
+    zs.next_out = output.data.data();
+    zs.avail_out = static_cast<uInt>(output.data.size());
 
     const int flush = last ? Z_FINISH : Z_SYNC_FLUSH;
     for (;;) {
@@ -101,22 +118,22 @@ compress_job(z_stream& zs,
             break;
         }
         if (zs.avail_out == 0) {
-            const size_t used = output.size();
+            const size_t used = output.data.size();
             const size_t nextSize = used > (std::numeric_limits<size_t>::max() / 2)
                                         ? used + (1U << 20)
                                         : used * 2;
-            output.resize(nextSize);
-            zs.next_out = output.data() + used;
-            zs.avail_out = static_cast<uInt>(output.size() - used);
+            output.data.resize(nextSize);
+            zs.next_out = output.data.data() + used;
+            zs.avail_out = static_cast<uInt>(output.data.size() - used);
         }
     }
-    output.resize(output.size() - zs.avail_out);
+    output.size = output.data.size() - zs.avail_out;
 }
 
 struct Slot
 {
-    std::vector<uint8_t> input;
-    std::vector<uint8_t> output;
+    ChunkBuffer input;
+    ChunkBuffer output;
     bool last{ false };
     bool done{ false };
 };
@@ -171,7 +188,7 @@ public:
 
     void
     submit(size_t index,
-           std::vector<uint8_t>& input,
+           ChunkBuffer& input,
            bool last)
     {
         {
@@ -181,8 +198,9 @@ public:
             }
             auto& slot = m_slots[index];
             // Swap instead of move so the caller keeps a reusable buffer.
-            slot.input.swap(input);
-            slot.output.clear();
+            slot.input.data.swap(input.data);
+            slot.input.size = input.size;
+            input.size = 0;
             slot.last = last;
             slot.done = false;
             m_ready.push_back(index);
@@ -191,7 +209,7 @@ public:
     }
 
     bool
-    wait(size_t index, std::vector<uint8_t>& output)
+    wait(size_t index, ChunkBuffer& output)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_done.wait(lock, [this, index] {
@@ -200,9 +218,12 @@ public:
         if (m_error != nullptr) {
             std::rethrow_exception(m_error);
         }
-        output.swap(m_slots[index].output);
-        const bool last = m_slots[index].last;
-        m_slots[index].done = false;
+        auto& slot = m_slots[index];
+        output.data.swap(slot.output.data);
+        output.size = slot.output.size;
+        slot.output.size = 0;
+        const bool last = slot.last;
+        slot.done = false;
         return last;
     }
 
@@ -240,10 +261,10 @@ private:
                 auto& slot = m_slots[index];
                 compress_job(zs, slot.input, slot.last, slot.output);
                 std::lock_guard<std::mutex> lock(m_mutex);
-                // Keep the input buffer's size: the caller swaps it back and
-                // read_chunk() resizes it to the same chunk size, which is a
-                // no-op.  Clearing it here would make that resize() zero-fill
-                // every chunk before fread() overwrites it.
+                // The buffers keep their allocation size; the caller swaps
+                // them back and read_chunk() only grows them when the chunk
+                // size actually changes.  Clearing or shrinking them here
+                // would make the next resize() zero-fill every chunk.
                 slot.done = true;
                 m_done.notify_one();
             } catch (...) {
@@ -274,10 +295,14 @@ private:
 CompressResult
 compress_libdeflate(FILE* input, uint64_t inputSize, int level, CountingWriter& writer)
 {
-    std::vector<uint8_t> data(static_cast<size_t>(inputSize));
+    // unique_ptr<uint8_t[]> default-initialises, unlike std::vector, which
+    // value-initialises (zero-fills) every byte before it is overwritten by
+    // fread() or libdeflate.
+    const size_t size = static_cast<size_t>(inputSize);
+    std::unique_ptr<uint8_t[]> data(new uint8_t[size == 0 ? 1 : size]);
     size_t total = 0;
-    while (total < data.size()) {
-        const size_t n = std::fread(data.data() + total, 1, data.size() - total, input);
+    while (total < size) {
+        const size_t n = std::fread(data.get() + total, 1, size - total, input);
         if (n == 0) {
             if (std::ferror(input)) {
                 throw std::runtime_error("read error");
@@ -290,23 +315,23 @@ compress_libdeflate(FILE* input, uint64_t inputSize, int level, CountingWriter& 
     if (std::fread(&extra, 1, 1, input) != 0) {
         throw std::runtime_error("input grew while reading");
     }
-    data.resize(total);
 
-    const uint32_t crc = crc32_update(0, data.data(), data.size());
+    const uint32_t crc = crc32_update(0, data.get(), size);
     auto* compressor = libdeflate_alloc_compressor(level);
     if (compressor == nullptr) {
         throw std::runtime_error("libdeflate_alloc_compressor failed");
     }
-    const size_t bound = libdeflate_deflate_compress_bound(compressor, data.size());
-    std::vector<uint8_t> compressed(bound);
+    const size_t bound = libdeflate_deflate_compress_bound(compressor, size);
+    const size_t capacity = bound == 0 ? 1 : bound;
+    std::unique_ptr<uint8_t[]> compressed(new uint8_t[capacity]);
     const size_t compressedSize = libdeflate_deflate_compress(
-        compressor, data.data(), data.size(), compressed.data(), compressed.size());
+        compressor, data.get(), size, compressed.get(), capacity);
     libdeflate_free_compressor(compressor);
-    if ((compressedSize == 0) && !data.empty()) {
+    if ((compressedSize == 0) && (size != 0)) {
         throw std::runtime_error("libdeflate compression failed");
     }
-    writer.write(compressed.data(), compressedSize);
-    return { data.size(), compressedSize, crc, {} };
+    writer.write(compressed.get(), compressedSize);
+    return { size, compressedSize, crc, {} };
 }
 
 }  // namespace
@@ -322,8 +347,10 @@ compress_deflate(FILE* input,
     if (chunkSize < 16384) {
         chunkSize = 16384;
     }
-    if (chunkSize > (1ULL << 30)) {
-        chunkSize = 1ULL << 30;
+    // The reader rejects chunk tables and chunk sizes above 128 MiB, so a
+    // larger chunk would only lose parallel decoding (and buffer more data).
+    if (chunkSize > (128ULL << 20)) {
+        chunkSize = 128ULL << 20;
     }
     const size_t nThreads = clamp_threads(threads);
     CountingWriter writer{ output, 0 };
@@ -335,37 +362,36 @@ compress_deflate(FILE* input,
         return compress_libdeflate(input, inputSize, level, writer);
     }
 
-    auto readNext = [&](std::vector<uint8_t>& buffer) -> bool {
-        size_t bytesRead = 0;
+    auto readNext = [&](ChunkBuffer& buffer) -> bool {
         bool eof = false;
-        read_chunk(input, chunkSize, buffer, bytesRead, eof);
-        return !(buffer.empty() && eof);
+        read_chunk(input, chunkSize, buffer, eof);
+        return !((buffer.size == 0) && eof);
     };
 
-    std::vector<uint8_t> pending;
+    ChunkBuffer pending;
     if (!readNext(pending)) {
         // Unknown-size empty input: emit an empty final DEFLATE block.
-        std::vector<uint8_t> empty;
-        std::vector<uint8_t> compressed;
+        ChunkBuffer empty;
+        ChunkBuffer compressed;
         z_stream zs{};
         init_raw_deflate(zs, level);
         compress_job(zs, empty, true, compressed);
         deflateEnd(&zs);
-        writer.write(compressed.data(), compressed.size());
+        writer.write(compressed.data.data(), compressed.size);
         return { 0, writer.count, 0, {} };
     }
 
-    std::vector<uint8_t> next;
+    ChunkBuffer next;
     bool haveNext = readNext(next);
 
     auto advance = [&]() {
-        pending.swap(next);
+        std::swap(pending, next);
     };
 
     if (nThreads == 1) {
         z_stream zs{};
         init_raw_deflate(zs, level);
-        std::vector<uint8_t> compressed;
+        ChunkBuffer compressed;
         uint64_t totalUncompressed = 0;
         uint32_t totalCrc = 0;
         std::vector<uint64_t> chunkOffsets;
@@ -373,10 +399,10 @@ compress_deflate(FILE* input,
             for (;;) {
                 const bool last = !haveNext;
                 compress_job(zs, pending, last, compressed);
-                writer.write(compressed.data(), compressed.size());
+                writer.write(compressed.data.data(), compressed.size);
                 chunkOffsets.push_back(writer.count);
-                totalCrc = crc32_update(totalCrc, pending.data(), pending.size());
-                totalUncompressed += pending.size();
+                totalCrc = crc32_update(totalCrc, pending.data.data(), pending.size);
+                totalUncompressed += pending.size;
                 if (last) {
                     break;
                 }
@@ -402,22 +428,22 @@ compress_deflate(FILE* input,
     uint64_t writeIndex = 0;
     std::vector<uint64_t> chunkOffsets;
 
-    auto submit = [&](std::vector<uint8_t>& item, bool last) {
+    auto submit = [&](ChunkBuffer& item, bool last) {
         const size_t slot = static_cast<size_t>(submitIndex % window);
-        totalCrc = crc32_update(totalCrc, item.data(), item.size());
-        totalUncompressed += item.size();
+        totalCrc = crc32_update(totalCrc, item.data.data(), item.size);
+        totalUncompressed += item.size;
         pipeline.submit(slot, item, last);
         ++submitIndex;
     };
 
-    std::vector<uint8_t> compressed;
+    ChunkBuffer compressed;
     auto drain = [&](bool waitAll) {
         while (writeIndex < submitIndex) {
             if (!waitAll && (submitIndex - writeIndex) < window) {
                 break;
             }
             pipeline.wait(static_cast<size_t>(writeIndex % window), compressed);
-            writer.write(compressed.data(), compressed.size());
+            writer.write(compressed.data.data(), compressed.size);
             chunkOffsets.push_back(writer.count);
             ++writeIndex;
         }

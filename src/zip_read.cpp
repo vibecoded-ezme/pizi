@@ -57,17 +57,108 @@ validate_entry_name(const std::string& name)
 }
 
 #if defined(_WIN32)
+// Windows paths are case-insensitive and may carry a trailing separator, so a
+// component-wise case-sensitive comparison can accept a path that the
+// filesystem resolves outside the root.  Compare the resolved prefix
+// ordinally, ignoring case, and require a separator or the end afterwards.
 bool
 path_is_within(const fs::path& root, const fs::path& candidate)
 {
-    auto rootIt = root.begin();
-    auto candidateIt = candidate.begin();
-    for (; rootIt != root.end(); ++rootIt, ++candidateIt) {
-        if (candidateIt == candidate.end() || *rootIt != *candidateIt) {
+    std::wstring base = root.wstring();
+    while (base.size() > 3 && (base.back() == L'\\' || base.back() == L'/')) {
+        base.pop_back();
+    }
+    const std::wstring path = candidate.wstring();
+    if (path.size() < base.size()) {
+        return false;
+    }
+    const int length = static_cast<int>(base.size());
+    if (CompareStringOrdinal(base.c_str(), length, path.c_str(), length, TRUE)
+        != CSTR_EQUAL) {
+        return false;
+    }
+    return path.size() == base.size()
+        || path[base.size()] == L'\\' || path[base.size()] == L'/';
+}
+
+// GetFinalPathNameByHandle() resolves every reparse point, so a handle opened
+// through a symlinked directory reports the real target.  Returns an empty
+// string when the platform cannot report it.
+std::wstring
+final_path_of_handle(HANDLE handle)
+{
+    DWORD size = GetFinalPathNameByHandleW(handle, nullptr, 0,
+                                           FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (size == 0) {
+        return {};
+    }
+    std::wstring buffer(size, L'\0');
+    const DWORD written = GetFinalPathNameByHandleW(
+        handle, buffer.data(), size, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (written == 0 || written >= size) {
+        return {};
+    }
+    buffer.resize(written);
+    // Drop the \\?\ prefix; \\?\UNC\server\share becomes \\server\share.
+    if (buffer.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+        buffer = L"\\\\" + buffer.substr(8);
+    } else if (buffer.rfind(L"\\\\?\\", 0) == 0) {
+        buffer.erase(0, 4);
+    }
+    return buffer;
+}
+
+// Reject a handle whose resolved target lies outside the extraction root.
+// This closes the check-then-create race: the file is already open, so a
+// symlink swapped in afterwards cannot redirect the writes that follow.
+void
+ensure_handle_within_root(HANDLE handle, const fs::path& root,
+                          const std::string& name)
+{
+    const std::wstring resolved = final_path_of_handle(handle);
+    if (!resolved.empty() && !path_is_within(root, fs::path(resolved))) {
+        throw std::runtime_error("unsafe ZIP entry path: " + name);
+    }
+}
+
+// Reject a path with an existing reparse point (symlink, junction, mount
+// point) in any component.  GetFinalPathNameByHandle() is the stronger check,
+// but not every platform resolves reparse points through it, so walk the
+// components explicitly.  Components that do not exist yet cannot redirect
+// anything and end the walk.
+bool
+has_reparse_component(const fs::path& root, const fs::path& relative)
+{
+    fs::path current = root;
+    for (const auto& part : relative) {
+        current /= part;
+        const DWORD attributes = GetFileAttributesW(current.wstring().c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
             return false;
         }
+        if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return true;
+        }
     }
-    return true;
+    return false;
+}
+
+// Apply the archived modification time through the open handle, so a path
+// swapped after the containment check cannot redirect it.
+void
+apply_metadata_handle(HANDLE handle, int64_t mtime)
+{
+    constexpr int64_t EPOCH_DIFFERENCE = 11644473600LL;
+    if (handle == INVALID_HANDLE_VALUE || mtime <= 0
+        || mtime > (std::numeric_limits<int64_t>::max() / 10000000LL) - EPOCH_DIFFERENCE) {
+        return;
+    }
+    const uint64_t ticks =
+        static_cast<uint64_t>(mtime + EPOCH_DIFFERENCE) * 10000000ULL;
+    FILETIME time;
+    time.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
+    time.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+    (void)SetFileTime(handle, nullptr, nullptr, &time);
 }
 #endif
 
@@ -202,6 +293,9 @@ dos_to_unix(uint16_t dosDate, uint16_t dosTime)
     // mktime is expensive and timestamps often repeat within an archive, so
     // memoize the conversion.  The cache is bounded to keep memory predictable.
     static std::unordered_map<uint32_t, int64_t> cache;
+    static std::mutex cacheMutex;
+    std::lock_guard<std::mutex> cacheLock(cacheMutex);
+    cache.reserve(256);
     const uint32_t key = (static_cast<uint32_t>(dosDate) << 16) | dosTime;
     const auto cached = cache.find(key);
     if (cached != cache.end()) {
@@ -538,6 +632,19 @@ decode_entry(const ZipEntry& entry,
     const bool pipeline = largeEntry && entry.independent;
     const bool rapidgzip = largeEntry && (decodeThreads >= 4);
 
+    // rapidgzip holds roughly one chunk buffer per decoder worker.  Bound that
+    // working set so a large -b or -p cannot balloon memory, independently of
+    // what the archive claims.
+    constexpr size_t RAPIDGZIP_MEMORY_BUDGET = 256U << 20;
+    constexpr size_t RAPIDGZIP_MIN_CHUNK = 64U << 10;
+    size_t rapidChunkSize = options.chunkSize;
+    if (options.threads > 0) {
+        const size_t perThread = RAPIDGZIP_MEMORY_BUDGET / options.threads;
+        if (perThread < rapidChunkSize) {
+            rapidChunkSize = std::max(RAPIDGZIP_MIN_CHUNK, perThread);
+        }
+    }
+
     bool decoded = false;
     if (pipeline) {
         decoded = decompress_independent(stream, output, testOnly, decodeThreads);
@@ -550,7 +657,7 @@ decode_entry(const ZipEntry& entry,
                     throw std::runtime_error("cannot open null device");
                 }
                 try {
-                    decompress_rapidgzip(stream, nullFd, options.threads, options.chunkSize);
+                    decompress_rapidgzip(stream, nullFd, options.threads, rapidChunkSize);
                 } catch (...) {
                     close_fd(nullFd);
                     throw;
@@ -562,7 +669,7 @@ decode_entry(const ZipEntry& entry,
                 if (fd < 0) {
                     throw std::runtime_error("cannot obtain output descriptor");
                 }
-                decompress_rapidgzip(stream, fd, options.threads, options.chunkSize);
+                decompress_rapidgzip(stream, fd, options.threads, rapidChunkSize);
             }
         } else if (!decompress_libdeflate(archive, stream, output, testOnly)) {
             decompress_zlib(archive, stream, output, testOnly);
@@ -954,9 +1061,27 @@ ZipReader::ensure_directory(ExtractCache& cache, const std::string& clean)
     try {
 #if defined(_WIN32)
         std::error_code error;
-        fs::create_directories(cache.root / fs::u8path(clean), error);
+        const fs::path directory = cache.root / fs::u8path(clean);
+        fs::create_directories(directory, error);
         if (error) {
             failure = error.message();
+        } else {
+            // Verify that a pre-existing reparse point did not redirect the
+            // directory outside the extraction root.  Best effort: if the
+            // platform cannot report the final path, keep the earlier check.
+            HANDLE handle = CreateFileW(directory.wstring().c_str(),
+                                        FILE_READ_ATTRIBUTES,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            if (handle != INVALID_HANDLE_VALUE) {
+                try {
+                    ensure_handle_within_root(handle, cache.root, clean);
+                } catch (const std::exception& error) {
+                    failure = error.what();
+                }
+                CloseHandle(handle);
+            }
         }
 #else
         ScopedFd directory(open_or_create_directory(cache.rootFd, clean, true));
@@ -1006,6 +1131,10 @@ ZipReader::extract_one(const ZipEntry& entry,
     if (!path_is_within(cache.root, resolved)) {
         throw std::runtime_error("unsafe ZIP entry path: " + entry.name);
     }
+    if (has_reparse_component(cache.root, fs::u8path(clean))) {
+        throw std::runtime_error("unsafe ZIP entry path (reparse point): "
+                                 + entry.name);
+    }
 
     if (directory) {
         ensure_directory(cache, clean);
@@ -1015,6 +1144,12 @@ ZipReader::extract_one(const ZipEntry& entry,
 
     const size_t slash = clean.rfind('/');
     ensure_directory(cache, slash == std::string::npos ? std::string() : clean.substr(0, slash));
+    // Re-check after the parent directory was created: a reparse point could
+    // have appeared in a component that did not exist during the first check.
+    if (has_reparse_component(cache.root, fs::u8path(clean))) {
+        throw std::runtime_error("unsafe ZIP entry path (reparse point): "
+                                 + entry.name);
+    }
 
     std::error_code error;
     if (fs::exists(target, error) && !options.force) {
@@ -1025,13 +1160,25 @@ ZipReader::extract_one(const ZipEntry& entry,
     FILE* output = nullptr;
     try {
         output = open_temp_file(target, temp);
+        // The temp file may have been created through a symlinked directory.
+        // Check the opened handle, not the path: the writes below go through
+        // this handle, so a later swap cannot redirect them.
+        ensure_handle_within_root(
+            reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(output))),
+            cache.root, entry.name);
         decode_entry(entry, m_path, archive, output, false, options);
-        if (std::fflush(output) != 0 || std::fclose(output) != 0) {
+        if (std::fflush(output) != 0) {
+            output = nullptr;
+            throw std::runtime_error("failed to flush output: " + temp.string());
+        }
+        apply_metadata_handle(
+            reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(output))),
+            entry.mtime);
+        if (std::fclose(output) != 0) {
             output = nullptr;
             throw std::runtime_error("failed to close output: " + temp.string());
         }
         output = nullptr;
-        apply_metadata(temp, entry.externalAttributes >> 16U, entry.mtime, false);
         commit_file(temp, target, options.force);
     } catch (...) {
         if (output != nullptr) {
@@ -1087,11 +1234,28 @@ ZipReader::extract_one(const ZipEntry& entry,
             throw std::runtime_error("failed to close output: " + tempName);
         }
         output = nullptr;
-        if (::renameat(parentFd.get(), tempName.c_str(),
-                       parentFd.get(), base.c_str()) != 0) {
+        if (!options.force) {
+            // linkat() fails with EEXIST if the output appeared after the
+            // earlier check, so it cannot clobber a concurrently created file.
+            if (::linkat(parentFd.get(), tempName.c_str(),
+                         parentFd.get(), base.c_str(), 0) == 0) {
+                (void)::unlinkat(parentFd.get(), tempName.c_str(), 0);
+                tempName.clear();
+            } else if (errno == EEXIST) {
+                throw std::runtime_error("output exists: " + clean + " (use -f)");
+            } else if (::renameat(parentFd.get(), tempName.c_str(),
+                                  parentFd.get(), base.c_str()) != 0) {
+                // Filesystems without hard links: fall back to rename().
+                throw_path_error("cannot commit output", base);
+            } else {
+                tempName.clear();
+            }
+        } else if (::renameat(parentFd.get(), tempName.c_str(),
+                              parentFd.get(), base.c_str()) != 0) {
             throw_path_error("cannot commit output", base);
+        } else {
+            tempName.clear();
         }
-        tempName.clear();
     } catch (...) {
         if (output != nullptr) {
             std::fclose(output);

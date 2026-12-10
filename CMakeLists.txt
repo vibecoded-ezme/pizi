@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pizi VERSION 0.3.1 LANGUAGES C CXX)
+project(pizi VERSION 0.3.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,6 +18,7 @@ option(PIZI_TSAN "Enable ThreadSanitizer" OFF)
 option(PIZI_MIMALLOC "Use mimalloc as the process allocator" OFF)
 option(PIZI_MIMALLOC_SELECTIVE "Use mimalloc only for independent-chunk decompression buffers" ON)
 option(PIZI_PIE "Build a position-independent executable" ON)
+option(PIZI_STATIC "Link a fully static executable where supported" OFF)
 
 set(PIZI_PGO "OFF" CACHE STRING "Profile-guided optimization: OFF, generate, or use")
 set(PIZI_PGO_DIR "${CMAKE_BINARY_DIR}/pgo" CACHE PATH "Directory holding PGO profile data")
@@ -142,6 +143,10 @@ if(PIZI_SANITIZE AND PIZI_TSAN)
   message(FATAL_ERROR "PIZI_SANITIZE and PIZI_TSAN are mutually exclusive")
 endif()
 
+if(PIZI_STATIC AND (PIZI_SANITIZE OR PIZI_TSAN))
+  message(FATAL_ERROR "PIZI_STATIC cannot be combined with sanitizers")
+endif()
+
 if(PIZI_SANITIZE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(pizi PRIVATE
     -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -204,7 +209,23 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   endif()
 endif()
 
-if(PIZI_PIE)
+# Fully static linking.  On Windows this removes the libstdc++/libc++/libgcc
+# DLL dependencies; on POSIX it produces a self-contained executable (musl or
+# glibc).  macOS does not support fully static executables.
+if(PIZI_STATIC)
+  if(APPLE)
+    message(WARNING "pizi: PIZI_STATIC is not supported on macOS; linking dynamically")
+  elseif(WIN32 OR MSYS OR CYGWIN)
+    target_link_options(pizi PRIVATE -static)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_link_options(pizi PRIVATE -static-libgcc -static-libstdc++)
+    endif()
+  else()
+    target_link_options(pizi PRIVATE -static -no-pie)
+  endif()
+endif()
+
+if(PIZI_PIE AND NOT (PIZI_STATIC AND NOT WIN32 AND NOT APPLE))
   include(CheckPIESupported)
   check_pie_supported()
   set_target_properties(pizi PROPERTIES POSITION_INDEPENDENT_CODE ON)

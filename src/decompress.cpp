@@ -333,19 +333,23 @@ decompress_libdeflate(FILE* archive, const DeflateStream& stream, FILE* output, 
     if (file_seek(archive, stream.dataOffset) != 0) {
         throw std::runtime_error("cannot seek archive");
     }
-    std::vector<uint8_t> compressed;
-    std::vector<uint8_t> outputBuffer;
+    // unique_ptr<uint8_t[]> default-initialises, unlike std::vector, which
+    // value-initialises (zero-fills) both buffers before they are overwritten.
+    const size_t compressedSize = static_cast<size_t>(stream.compressedSize);
+    const size_t outputSize =
+        static_cast<size_t>(std::max<uint64_t>(stream.uncompressedSize, 1));
+    std::unique_ptr<uint8_t[]> compressed;
+    std::unique_ptr<uint8_t[]> outputBuffer;
     try {
-        compressed.resize(static_cast<size_t>(stream.compressedSize));
-        if (!compressed.empty()) {
-            read_exact(archive, compressed.data(), compressed.size());
-        }
-        outputBuffer.resize(
-            static_cast<size_t>(std::max<uint64_t>(stream.uncompressedSize, 1)));
+        compressed.reset(new uint8_t[compressedSize == 0 ? 1 : compressedSize]);
+        outputBuffer.reset(new uint8_t[outputSize]);
     } catch (const std::bad_alloc&) {
         // Not enough memory for a one-shot decode; the bounded streaming
         // decoder can still handle the entry.
         return false;
+    }
+    if (compressedSize != 0) {
+        read_exact(archive, compressed.get(), compressedSize);
     }
     auto* decompressor = libdeflate_alloc_decompressor();
     if (decompressor == nullptr) {
@@ -355,23 +359,23 @@ decompress_libdeflate(FILE* archive, const DeflateStream& stream, FILE* output, 
     size_t actualOut = 0;
     const auto result = libdeflate_deflate_decompress_ex(
         decompressor,
-        compressed.data(), compressed.size(),
-        outputBuffer.data(), outputBuffer.size(),
+        compressed.get(), compressedSize,
+        outputBuffer.get(), outputSize,
         &actualIn, &actualOut);
     libdeflate_free_decompressor(decompressor);
     if (result != LIBDEFLATE_SUCCESS) {
         throw std::runtime_error("invalid DEFLATE data: " + stream.name);
     }
     if ((actualOut != stream.uncompressedSize)
-        || (actualIn > compressed.size())) {
+        || (actualIn > compressedSize)) {
         throw std::runtime_error("uncompressed size mismatch: " + stream.name);
     }
-    const uint32_t crc = crc32_update(0, outputBuffer.data(), actualOut);
+    const uint32_t crc = crc32_update(0, outputBuffer.get(), actualOut);
     if (crc != stream.crc) {
         throw std::runtime_error("CRC32 mismatch: " + stream.name);
     }
     if (!testOnly && actualOut > 0) {
-        write_all(output, outputBuffer.data(), actualOut);
+        write_all(output, outputBuffer.get(), actualOut);
     }
     return true;
 }
@@ -421,6 +425,7 @@ public:
 
     void submit(size_t index,
                 ChunkBytes& input,
+                size_t inputSize,
                 size_t outputSize)
     {
         {
@@ -428,6 +433,7 @@ public:
             auto& slot = m_slots[index % m_window];
             // Swap instead of move so the caller keeps a reusable buffer.
             slot.input.swap(input);
+            slot.inputSize = inputSize;
             // Only resize when the size actually changes.  resize() value-
             // initialises the new elements, so resizing a buffer that is
             // already outputSize long would zero-fill the whole chunk again:
@@ -465,6 +471,7 @@ private:
     struct Slot
     {
         ChunkBytes input;
+        size_t inputSize{ 0 };
         ChunkBytes output;
         bool done{ false };
         bool failed{ false };
@@ -491,7 +498,7 @@ private:
                 ? LIBDEFLATE_BAD_DATA
                 : libdeflate_deflate_decompress_ex(
                     decompressor,
-                    slot.input.data(), slot.input.size(),
+                    slot.input.data(), slot.inputSize,
                     slot.output.data(), slot.output.size(),
                     &actualIn, &actualOut);
             {
@@ -614,7 +621,12 @@ decompress_independent(const DeflateStream& stream,
                 failed = true;
                 break;
             }
-            buffer.resize(static_cast<size_t>(span) + (i + 1 < chunks ? 2 : 0));
+            // Grow only: resize() zero-fills the new tail, so shrinking the
+            // buffer between chunks would make every chunk pay that cost.
+            const size_t needed = static_cast<size_t>(span) + (i + 1 < chunks ? 2 : 0);
+            if (buffer.size() < needed) {
+                buffer.resize(needed);
+            }
             read_exact(archive, buffer.data(), static_cast<size_t>(span));
             if (i + 1 < chunks) {
                 buffer[static_cast<size_t>(span)] = 0x03;
@@ -623,7 +635,7 @@ decompress_independent(const DeflateStream& stream,
             const uint64_t offset = static_cast<uint64_t>(i) * stream.chunkSize;
             const size_t expected = static_cast<size_t>(std::min<uint64_t>(
                 stream.chunkSize, stream.uncompressedSize - offset));
-            inflater.submit(i, buffer, expected);
+            inflater.submit(i, buffer, needed, expected);
             ++submitIndex;
             drainOne(false);
             if (failed) {
@@ -771,12 +783,15 @@ decompress_rapidgzip(const DeflateStream& stream,
         if (size == 0) {
             return;
         }
-        if (rapidgzip::writeAll(chunk, outputFd, offset, size) != 0) {
-            throw std::runtime_error("failed to write decompressed output");
-        }
+        // Write and checksum in a single traversal.  rapidgzip's writeAll()
+        // walks the same buffers, so doing both here avoids reading every
+        // decoded byte twice.
         for (auto it = rapidgzip::deflate::DecodedData::Iterator(*chunk, offset, size);
              static_cast<bool>(it); ++it) {
             const auto& [buffer, bufferSize] = *it;
+            if (rapidgzip::writeAllToFd(outputFd, buffer, bufferSize) != 0) {
+                throw std::runtime_error("failed to write decompressed output");
+            }
             crc = crc32_update(crc, buffer, bufferSize);
         }
         total += size;

@@ -158,7 +158,11 @@ allowed_cpus()
     cpu_set_t set;
     CPU_ZERO(&set);
     if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        // Stop once every allowed CPU has been found instead of scanning the
+        // whole CPU_SETSIZE mask (typically 1024 entries).
+        const int allowed = CPU_COUNT(&set);
+        for (int cpu = 0; cpu < CPU_SETSIZE
+             && static_cast<int>(cpus.size()) < allowed; ++cpu) {
             if (CPU_ISSET(cpu, &set)) {
                 cpus.push_back(cpu);
             }

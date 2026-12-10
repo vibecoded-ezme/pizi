@@ -27,57 +27,44 @@
 
 namespace pizi
 {
-namespace
-{
-int64_t
-to_unix_time(const fs::file_time_type& value)
-{
-    const auto system = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-        value - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
-    return static_cast<int64_t>(std::chrono::system_clock::to_time_t(system));
-}
-
-
-}  // namespace
-
 FileInfo
 file_info(const fs::path& path)
 {
     FileInfo info;
+#if defined(_WIN32)
     std::error_code error;
     const auto linkStatus = fs::symlink_status(path, error);
     if (error) {
         throw std::runtime_error("cannot inspect '" + path.string() + "': " + error.message());
     }
     info.isSymlink = fs::is_symlink(linkStatus);
-    const auto status = fs::status(path, error);
-    if (error) {
-        throw std::runtime_error("cannot inspect '" + path.string() + "': " + error.message());
-    }
-    info.isDirectory = fs::is_directory(status);
-    info.size = fs::is_regular_file(status) ? fs::file_size(path, error) : 0;
-    if (error) {
-        throw std::runtime_error("cannot inspect '" + path.string() + "': " + error.message());
-    }
-    const auto mtime = fs::last_write_time(path, error);
-    if (!error) {
-        info.mtime = to_unix_time(mtime);
-    }
-
-#if defined(_WIN32)
+    // A single stat call supplies the size, mode and timestamp.  The previous
+    // code issued symlink_status, status, file_size, last_write_time and
+    // _wstat64 for the same path.
     struct _stat64 st{};
-    if (_wstat64(path.wstring().c_str(), &st) == 0) {
-        info.mode = static_cast<uint32_t>(st.st_mode);
-        if (info.mtime == 0) {
-            info.mtime = static_cast<int64_t>(st.st_mtime);
-        }
+    if (_wstat64(path.wstring().c_str(), &st) != 0) {
+        throw std::runtime_error("cannot inspect '" + path.string() + "': "
+                                 + std::strerror(errno));
     }
+    info.isDirectory = (st.st_mode & _S_IFDIR) != 0;
+    info.size = (st.st_mode & _S_IFREG) != 0
+        ? static_cast<uint64_t>(st.st_size) : 0;
+    info.mode = static_cast<uint32_t>(st.st_mode);
+    info.mtime = static_cast<int64_t>(st.st_mtime);
 #else
+    // lstat() alone yields the symlink flag, type, size, mode and timestamp.
+    // Symlinks are rejected or skipped before file_info() is called, so not
+    // following them here matches the previous behaviour for accepted inputs.
     struct stat st{};
-    if (::lstat(path.c_str(), &st) == 0) {
-        info.mode = static_cast<uint32_t>(st.st_mode);
-        info.mtime = static_cast<int64_t>(st.st_mtime);
+    if (::lstat(path.c_str(), &st) != 0) {
+        throw std::runtime_error("cannot inspect '" + path.string() + "': "
+                                 + std::strerror(errno));
     }
+    info.isSymlink = S_ISLNK(st.st_mode);
+    info.isDirectory = S_ISDIR(st.st_mode);
+    info.size = S_ISREG(st.st_mode) ? static_cast<uint64_t>(st.st_size) : 0;
+    info.mode = static_cast<uint32_t>(st.st_mode);
+    info.mtime = static_cast<int64_t>(st.st_mtime);
 #endif
     if (info.mode == 0) {
         info.mode = info.isDirectory ? 0755U : 0644U;
@@ -237,23 +224,54 @@ truncate_file(FILE* file, uint64_t size)
 void
 commit_file(const fs::path& temp, const fs::path& target, bool force)
 {
-    std::error_code error;
-    if (fs::exists(target, error)) {
-        if (!force) {
-            fs::remove(temp, error);
-            throw std::runtime_error("output exists: " + target.string() + " (use -f)");
-        }
-        fs::remove(target, error);
-        if (error) {
-            fs::remove(temp, error);
-            throw std::runtime_error("cannot replace '" + target.string() + "': " + error.message());
-        }
+#if defined(_WIN32)
+    // MoveFileEx() is the atomic primitive: with MOVEFILE_REPLACE_EXISTING it
+    // replaces the target, without it the call fails if the target appeared.
+    // The old remove-then-rename sequence left a window in which an attacker
+    // could recreate the target.
+    const DWORD flags = force ? MOVEFILE_REPLACE_EXISTING : 0;
+    if (MoveFileExW(temp.wstring().c_str(), target.wstring().c_str(), flags) != 0) {
+        return;
     }
-    fs::rename(temp, target, error);
-    if (error) {
-        fs::remove(temp, error);
-        throw std::runtime_error("cannot commit '" + target.string() + "': " + error.message());
+    const DWORD code = GetLastError();
+    remove_quiet(temp);
+    if ((code == ERROR_ALREADY_EXISTS) || (code == ERROR_FILE_EXISTS)) {
+        throw std::runtime_error("output exists: " + target.string() + " (use -f)");
     }
+    throw std::runtime_error("cannot commit '" + target.string()
+                             + "': error " + std::to_string(code));
+#else
+    if (force) {
+        // rename() atomically replaces an existing target.
+        if (::rename(temp.c_str(), target.c_str()) != 0) {
+            const int saved = errno;
+            remove_quiet(temp);
+            throw std::runtime_error("cannot commit '" + target.string() + "': "
+                                     + std::strerror(saved));
+        }
+        return;
+    }
+    // link() fails with EEXIST if the target appeared after the caller's
+    // existence check, so the commit is atomic and never overwrites.  The temp
+    // file was created in the target's directory, hence on the same filesystem.
+    if (::link(temp.c_str(), target.c_str()) == 0) {
+        remove_quiet(temp);
+        return;
+    }
+    const int linkError = errno;
+    if (linkError == EEXIST) {
+        remove_quiet(temp);
+        throw std::runtime_error("output exists: " + target.string() + " (use -f)");
+    }
+    // Filesystems without hard links: rename() still cannot be redirected, but
+    // it can replace a target that appeared after the existence check.
+    if (::rename(temp.c_str(), target.c_str()) != 0) {
+        const int saved = errno;
+        remove_quiet(temp);
+        throw std::runtime_error("cannot commit '" + target.string() + "': "
+                                 + std::strerror(saved));
+    }
+#endif
 }
 
 void
