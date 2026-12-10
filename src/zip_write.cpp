@@ -11,6 +11,7 @@
 #include <system_error>
 
 #include "compress.hpp"
+#include "cpu_topology.hpp"
 
 namespace pizi
 {
@@ -36,6 +37,29 @@ filename_utf8(const fs::path& path)
 // Single decision rule for automatic method selection, shared by the
 // precompressed (small-file) and streamed (large-file) paths: in auto mode a
 // stored entry is used whenever compression does not make the data smaller.
+// The chunk table is stored in a single ZIP extra field, whose payload length
+// is a 16-bit value, and each entry costs 4 bytes (8 for archives that may
+// exceed 4 GiB).  Entries larger than what the requested chunk size can cover
+// need larger chunks; otherwise the table would not fit and the archive would
+// silently lose parallel decoding.
+uint64_t
+chunk_size_for(uint64_t entrySize, uint64_t requested)
+{
+    // Worst-case extra field: 4 header bytes, 10 fixed payload bytes, the
+    // chunk offsets, a ZIP64 size record (24) and a ZIP64 offset record (12),
+    // plus the 9-byte timestamp field.
+    constexpr uint64_t MAX_NARROW_CHUNKS = 16369;  // 4-byte offsets
+    constexpr uint64_t MAX_WIDE_CHUNKS = 8184;     // 8-byte offsets
+    if (entrySize == 0) {
+        return requested;
+    }
+    const uint64_t maxChunks = entrySize >= ZIP64_THRESHOLD
+        ? MAX_WIDE_CHUNKS
+        : MAX_NARROW_CHUNKS;
+    const uint64_t minimum = (entrySize + maxChunks - 1) / maxChunks;
+    return std::max(requested, minimum);
+}
+
 bool
 store_in_auto_mode(const WriteOptions& options,
                    uint64_t compressedSize,
@@ -61,11 +85,13 @@ ZipWriter::ZipWriter(const fs::path& path, const WriteOptions& options) :
     if (m_options.chunkSize < 16384) {
         m_options.chunkSize = 16384;
     }
-    if (m_options.chunkSize > (1ULL << 30)) {
-        m_options.chunkSize = 1ULL << 30;
+    // The reader rejects chunk tables above 128 MiB, so a larger size would
+    // only lose parallel decoding.
+    if (m_options.chunkSize > (128ULL << 20)) {
+        m_options.chunkSize = 128ULL << 20;
     }
     if (m_options.threads == 0) {
-        m_options.threads = std::max<size_t>(1, std::thread::hardware_concurrency());
+        m_options.threads = std::max<size_t>(1, cpu_topology().logical);
     }
     m_options.threads = std::min<size_t>(64, std::max<size_t>(1, m_options.threads));
 
@@ -246,9 +272,11 @@ ZipWriter::add_paths(const std::vector<fs::path>& paths)
                         try {
                             input = open_file(entries[index].path, "rb");
                             output = open_temp_file(m_target, result.temp);
+                            const uint64_t chunkSize = chunk_size_for(
+                                entries[index].info.size, m_options.chunkSize);
                             const CompressResult compressed = compress_deflate(
                                 input, entries[index].info.size, output, m_options.level,
-                                perJob, m_options.chunkSize);
+                                perJob, static_cast<size_t>(chunkSize));
                             std::fclose(input);
                             input = nullptr;
                             if (std::fflush(output) != 0 || std::fclose(output) != 0) {
@@ -259,6 +287,7 @@ ZipWriter::add_paths(const std::vector<fs::path>& paths)
                             result.compressedSize = compressed.compressedSize;
                             result.uncompressedSize = compressed.uncompressedSize;
                             result.crc = compressed.crc;
+                            result.chunkSize = chunkSize;
                             result.chunkOffsets = compressed.chunkOffsets;
                             result.ready = true;
                             precompressed[index] = std::move(result);
@@ -360,6 +389,7 @@ ZipWriter::write_precompressed(const PendingEntry& pending, const Precompressed&
     entry.externalAttributes = (pending.info.mode & 0xFFFFU) << 16U;
     entry.localOffset = m_offset;
     entry.independent = !store;
+    entry.chunkSize = store ? 0 : data.chunkSize;
     entry.chunkOffsets = store ? std::vector<uint64_t>{} : data.chunkOffsets;
     dos_datetime(pending.info.mtime, entry.dosDate, entry.dosTime);
 
@@ -508,7 +538,7 @@ ZipWriter::write_extra_fields(const CentralEntry& entry, bool local, std::vector
             uint8_t* p = extra.data() + base + 4;
             p[0] = 1;  // version
             p[1] = static_cast<uint8_t>(0x01 | (wide ? 0x02 : 0x00));
-            store_u32(p + 2, static_cast<uint32_t>(m_options.chunkSize));
+            store_u32(p + 2, static_cast<uint32_t>(entry.chunkSize));
             store_u32(p + 6, static_cast<uint32_t>(entry.chunkOffsets.size()));
             p += 10;
             for (uint64_t offset : entry.chunkOffsets) {
@@ -520,6 +550,9 @@ ZipWriter::write_extra_fields(const CentralEntry& entry, bool local, std::vector
                     p += 4;
                 }
             }
+        } else {
+            throw std::runtime_error("chunk table for '" + entry.name
+                                     + "' does not fit in a ZIP extra field");
         }
     }
 
@@ -583,13 +616,15 @@ ZipWriter::add_file(const fs::path& path, const std::string& name, const FileInf
             entry.uncompressedSize = total;
         } else {
             const uint64_t payloadOffset = m_offset;
+            const uint64_t chunkSize = chunk_size_for(info.size, m_options.chunkSize);
             const CompressResult result = compress_deflate(
                 input, info.size, m_file, m_options.level, m_options.threads,
-                m_options.chunkSize);
+                static_cast<size_t>(chunkSize));
             entry.crc = result.crc;
             entry.uncompressedSize = result.uncompressedSize;
             entry.compressedSize = result.compressedSize;
             entry.independent = true;
+            entry.chunkSize = chunkSize;
             entry.chunkOffsets = result.chunkOffsets;
             m_offset += result.compressedSize;
 

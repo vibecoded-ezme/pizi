@@ -153,7 +153,7 @@ def main():
                         str(generic), str(corpus)], check=True,
                        stdout=subprocess.DEVNULL)
     unlink(independent)
-    subprocess.run([pizi, "a", "-f", "-6", "-p", "12", "-b", "1024",
+    subprocess.run([pizi, "a", "-f", "-6", "-p", "12",
                     str(independent), str(corpus)], check=True,
                    stdout=subprocess.DEVNULL)
     results["inputs"] = {
@@ -195,14 +195,14 @@ def main():
     if multi_ok:
         multi_size = sum(p.stat().st_size for p in multi_source.iterdir() if p.is_file())
         multi_archive = work / "multi-pizi.zip"
-        subprocess.run([pizi, "a", "-f", "-6", "-p", "12", "-b", "1024",
+        subprocess.run([pizi, "a", "-f", "-6", "-p", "12",
                         str(multi_archive), str(multi_source)], check=True,
                        stdout=subprocess.DEVNULL)
         results["multi"]["input_size"] = multi_size
         results["multi"]["archive_size"] = multi_archive.stat().st_size
         for thread in threads:
             results["multi"][f"compress-pizi-{thread}"] = compression_row(
-                "pizi", [pizi, "a", "-f", "-6", "-p", str(thread), "-b", "1024",
+                "pizi", [pizi, "a", "-f", "-6", "-p", str(thread),
                          str(work / f"multi-pizi-{thread}.zip"), str(multi_source)],
                 str(work / f"multi-pizi-{thread}.zip"), multi_size, args.repeats)
         if have["zip"]:
@@ -244,7 +244,7 @@ def main():
     for thread in scale_threads:
         archive = work / f"scale-{thread}.zip"
         results["scaling"][f"compress-{thread}"] = compression_row(
-            "pizi", [pizi, "a", "-f", "-6", "-p", str(thread), "-b", "1024",
+            "pizi", [pizi, "a", "-f", "-6", "-p", str(thread),
                      str(archive), str(corpus)], str(archive), size, args.repeats)
         results["scaling"][f"decomp-independent-{thread}"] = decompression_row(
             "pizi", thread, [pizi, "t", "-p", str(thread), str(independent)],

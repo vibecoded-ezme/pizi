@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common.hpp"
+#include "cpu_topology.hpp"
 #include "pizi_version.h"
 #include "zip_read.hpp"
 #include "zip_write.hpp"
@@ -31,11 +32,12 @@ struct Options
     std::vector<std::string> inputs;
     int level{ 6 };
     size_t threads{ 0 };
-    size_t chunkKiB{ 1024 };
+    size_t chunkKiB{ 512 };
     bool verbose{ false };
     bool force{ false };
     bool help{ false };
     bool version{ false };
+    bool showCpus{ false };
     pizi::Method method{ pizi::Method::Auto };
     std::string destination{ "." };
 };
@@ -60,12 +62,13 @@ print_usage()
         "\n"
         "Options:\n"
         "  -0 .. -9       Compression level (0 = store, 1..9 = deflate)\n"
-        "  -p N           Worker threads (0 = all cores, default)\n"
+        "  -p N           Worker threads (0 = auto, default)\n"
         "  -b N           Chunk size in KiB for parallel DEFLATE (default 1024)\n"
         "  -m METHOD      Compression method: store, deflate, auto (default auto)\n"
         "  -C DIR         Extraction directory (default .)\n"
         "  -f             Overwrite existing files\n"
         "  -v             Verbose output\n"
+        "  --cpus         Print detected CPU topology and exit\n"
         "  -h, --help     Show this help\n"
         "  -V, --version  Show version\n"
         "\n"
@@ -128,6 +131,10 @@ parse_options(int argc, char** argv, Options& options)
         options.version = true;
         return true;
     }
+    if (command == "--cpus") {
+        options.showCpus = true;
+        return true;
+    }
     if (command == "a" || command == "add") {
         options.command = "a";
     } else if (command == "x" || command == "extract") {
@@ -167,8 +174,8 @@ parse_options(int argc, char** argv, Options& options)
                 std::fprintf(stderr, "pizi: -b needs a positive integer (KiB)\n");
                 return false;
             }
-            if (options.chunkKiB > (1U << 20)) {
-                options.chunkKiB = 1U << 20;
+            if (options.chunkKiB > (128U << 10)) {
+                options.chunkKiB = 128U << 10;
             }
             continue;
         }
@@ -297,6 +304,10 @@ main(int argc, char** argv)
     }
     if (options.version) {
         std::printf("pizi %s\n", PIZI_VERSION);
+        return 0;
+    }
+    if (options.showCpus) {
+        pizi::print_cpu_topology(stdout);
         return 0;
     }
     if (options.archive.empty()) {

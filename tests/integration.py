@@ -40,6 +40,21 @@ def sha(path):
     return h.hexdigest()
 
 
+def chunk_table(info):
+    """Return (chunk size, chunk count) from the pizi extra field."""
+    extra = info.extra
+    pos = 0
+    while pos + 4 <= len(extra):
+        field = int.from_bytes(extra[pos:pos + 2], "little")
+        size = int.from_bytes(extra[pos + 2:pos + 4], "little")
+        if field == 0x707A and size >= 10:
+            body = extra[pos + 4:pos + 4 + size]
+            return (int.from_bytes(body[2:6], "little"),
+                    int.from_bytes(body[6:10], "little"))
+        pos += 4 + size
+    return (0, 0)
+
+
 def tree(root):
     result = {}
     for path in sorted(Path(root).rglob("*")):
@@ -410,6 +425,82 @@ def test_auto_method(base):
           "auto: explicit deflate is not overridden")
 
 
+def test_large_chunk_table(base):
+    # The chunk table must fit in one ZIP extra field.  A too-small -b used to
+    # drop it silently, turning a parallel archive into a serial one, so the
+    # writer now grows the chunk size for the entry instead.
+    source = base / "chunk-table.bin"
+    blocks = 260
+    with open(source, "wb") as handle:
+        block = b"\0" * (1 << 20)
+        for _ in range(blocks):
+            handle.write(block)
+    archive = base / "chunk-table.zip"
+    result = run(["a", "-f", "-1", "-b", "16", "-m", "deflate",
+                  "-p", "4", str(archive), str(source)])
+    check(result.returncode == 0, "chunk table: create")
+    if result.returncode != 0:
+        return
+    with zipfile.ZipFile(archive) as z:
+        info = z.infolist()[0]
+    chunk, count = chunk_table(info)
+    check(count > 0, "chunk table: present with a tiny -b")
+    check(chunk > (16 << 10), "chunk table: chunk size grown to fit")
+    check(info.file_size == blocks << 20, "chunk table: size")
+    result = run(["t", "-p", "1", str(archive)])
+    check(result.returncode == 0, "chunk table: test -p 1")
+    out = base / "out-chunk-table"
+    out.mkdir()
+    result = run(["x", "-f", "-p", "1", "-C", str(out), str(archive)])
+    check(result.returncode == 0, "chunk table: extract -p 1")
+    check(sha(source) == sha(out / source.name), "chunk table: content")
+
+
+def test_cpu_topology(base):
+    result = run(["--cpus"])
+    check(result.returncode == 0, "cpu topology: command")
+    if result.returncode != 0:
+        return
+    values = {}
+    for line in result.stdout.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            values[key.strip()] = value.strip()
+    try:
+        logical = int(values["logical cpus"])
+        physical = int(values["physical cores"])
+        performance = int(values["performance cores"])
+        efficiency = int(values["efficiency cores"])
+        automatic = int(values["auto threads"])
+    except (KeyError, ValueError):
+        check(False, "cpu topology: parse output")
+        return
+    check(1 <= performance <= physical <= logical, "cpu topology: sane core counts")
+    check(efficiency >= 0, "cpu topology: sane efficiency count")
+    limit = min(logical, 64)
+    check(automatic == limit, "cpu topology: automatic thread count")
+
+
+def test_auto_threads(base):
+    # Exercise the automatic thread cap on an archive that takes the
+    # independent-chunk decoder (>= 4 MiB compressed and uncompressed).
+    source = base / "auto-threads.bin"
+    source.write_bytes(os.urandom(5 << 20))
+    archive = base / "auto-threads.zip"
+    result = run(["a", "-f", "-6", "-m", "deflate", "-p", "4",
+                  str(archive), str(source)])
+    check(result.returncode == 0, "auto threads: create")
+    if result.returncode != 0:
+        return
+    result = run(["t", "-p", "0", str(archive)])
+    check(result.returncode == 0, "auto threads: test -p 0")
+    out = base / "out-auto-threads"
+    out.mkdir()
+    result = run(["x", "-f", "-p", "0", "-C", str(out), str(archive)])
+    check(result.returncode == 0, "auto threads: extract -p 0")
+    check(sha(source) == sha(out / source.name), "auto threads: content")
+
+
 def test_setuid_stripped(base):
     if os.name != "posix":
         return
@@ -469,6 +560,9 @@ def main():
         test_symlink_target_not_followed(base)
         test_directory_creation_failure(base)
         test_auto_method(base)
+        test_large_chunk_table(base)
+        test_cpu_topology(base)
+        test_auto_threads(base)
         test_setuid_stripped(base)
         test_symlink_parent_rejected(base)
     finally:

@@ -333,12 +333,20 @@ decompress_libdeflate(FILE* archive, const DeflateStream& stream, FILE* output, 
     if (file_seek(archive, stream.dataOffset) != 0) {
         throw std::runtime_error("cannot seek archive");
     }
-    std::vector<uint8_t> compressed(static_cast<size_t>(stream.compressedSize));
-    if (!compressed.empty()) {
-        read_exact(archive, compressed.data(), compressed.size());
+    std::vector<uint8_t> compressed;
+    std::vector<uint8_t> outputBuffer;
+    try {
+        compressed.resize(static_cast<size_t>(stream.compressedSize));
+        if (!compressed.empty()) {
+            read_exact(archive, compressed.data(), compressed.size());
+        }
+        outputBuffer.resize(
+            static_cast<size_t>(std::max<uint64_t>(stream.uncompressedSize, 1)));
+    } catch (const std::bad_alloc&) {
+        // Not enough memory for a one-shot decode; the bounded streaming
+        // decoder can still handle the entry.
+        return false;
     }
-    std::vector<uint8_t> outputBuffer(
-        static_cast<size_t>(std::max<uint64_t>(stream.uncompressedSize, 1)));
     auto* decompressor = libdeflate_alloc_decompressor();
     if (decompressor == nullptr) {
         throw std::runtime_error("libdeflate_alloc_decompressor failed");
@@ -420,7 +428,13 @@ public:
             auto& slot = m_slots[index % m_window];
             // Swap instead of move so the caller keeps a reusable buffer.
             slot.input.swap(input);
-            slot.output.resize(outputSize);
+            // Only resize when the size actually changes.  resize() value-
+            // initialises the new elements, so resizing a buffer that is
+            // already outputSize long would zero-fill the whole chunk again:
+            // a full extra pass over every decompressed byte.
+            if (slot.output.size() != outputSize) {
+                slot.output.resize(outputSize);
+            }
             slot.done = false;
             slot.failed = false;
             m_ready.push_back(index);
@@ -437,12 +451,13 @@ public:
         auto& slot = m_slots[index % m_window];
         const bool ok = !slot.failed;
         if (ok) {
+            // Swap rather than clear so both vectors keep their capacity and
+            // their exact size.  A cleared buffer would be re-initialised by
+            // the next resize(), zero-filling the whole chunk again.
             output.swap(slot.output);
         } else {
             output.clear();
         }
-        slot.input.clear();
-        slot.output.clear();
         return ok;
     }
 

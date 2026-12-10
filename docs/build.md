@@ -45,17 +45,22 @@ libraries. `PREFIX` defaults to the CMake install prefix (`/usr/local`).
 - `PIZI_FETCH_ISAL=ON|OFF` (default ON): allow fetching ISA-L when no suitable
   system copy exists.
 - `PIZI_NATIVE=ON` (default OFF): compile with `-march=native -mtune=native`.
+  The flags also apply to fetched dependencies: zlib-ng gets
+  `WITH_NATIVE_INSTRUCTIONS=ON` (and drops its runtime CPU dispatch), while
+  libdeflate, ISA-L, and rapidgzip inherit the global native flags. mimalloc's
+  own architecture preset is disabled so it does not downgrade `-march=native`.
   Non-portable; opt-in.
 - `PIZI_LTO=ON` (default OFF): enable interprocedural optimization. The
   dependencies are not LTO'd, so the gain is limited.
 - `PIZI_SANITIZE=ON`: AddressSanitizer + UndefinedBehaviorSanitizer.
 - `PIZI_TSAN=ON`: ThreadSanitizer (mutually exclusive with `PIZI_SANITIZE`).
 - `PIZI_MIMALLOC=ON` (default OFF): link the pinned mimalloc allocator with
-  global `malloc`/`new` override. Fetched only when enabled.
-- `PIZI_MIMALLOC_SELECTIVE=ON` (default OFF): link mimalloc without global
-  override and use it only for independent-chunk decompression buffers. This is
-  mutually exclusive with `PIZI_MIMALLOC`. Generic ZIP paths keep the platform
-  allocator.
+  global `malloc`/`new` override. It replaces selective mode when both are
+  enabled.
+- `PIZI_MIMALLOC_SELECTIVE=ON` (default ON): link mimalloc without global
+  override and use it only for independent-chunk decompression buffers. Generic
+  ZIP paths keep the platform allocator. Disable it with
+  `-DPIZI_MIMALLOC_SELECTIVE=OFF` to build without mimalloc.
 - `PIZI_PIE=ON|OFF` (default ON): build a PIE. Disable it for fully static musl
   builds, where the fetched static dependencies are not built as PIC.
 - `PIZI_PGO=generate|use` and `PIZI_PGO_DIR`: two-stage PGO for zlib-ng.
@@ -72,8 +77,8 @@ builds add FORTIFY.
 - libdeflate `v1.27`
 - zlib-ng `2.3.3` (zlib-compatible mode)
 - rapidgzip `rapidgzip-v0.16.2` (headers only)
-- mimalloc (optional, pinned commit, fetched only with `PIZI_MIMALLOC=ON` or
-  `PIZI_MIMALLOC_SELECTIVE=ON`)
+- mimalloc (pinned commit, fetched when either mimalloc option is enabled;
+  `PIZI_MIMALLOC_SELECTIVE=ON` is the default)
 
 CMake fetches dependency sources into the build directory; they are not
 committed.
@@ -145,9 +150,9 @@ links the host libstdc++, which is built against glibc. A musl-targeted C++
 toolchain is required.
 
 `PIZI_MIMALLOC=ON` enables the global mimalloc override.
-`PIZI_MIMALLOC_SELECTIVE=ON` limits mimalloc to independent-chunk decompression
-buffers. If no native musl C++ compiler is installed, Zig can provide one;
-tested with Zig 0.17.1 using wrapper scripts around
+`PIZI_MIMALLOC_SELECTIVE=ON` (the default) limits mimalloc to independent-chunk
+decompression buffers. If no native musl C++ compiler is installed, Zig can
+provide one; tested with Zig 0.17.1 using wrapper scripts around
 `zig cc -target x86_64-linux-musl` and
 `zig c++ -target x86_64-linux-musl`.
 

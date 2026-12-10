@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(pizi VERSION 0.2.1 LANGUAGES C CXX)
+project(pizi VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +16,7 @@ option(PIZI_LTO "Enable interprocedural optimization (dependencies are not LTO)"
 option(PIZI_SANITIZE "Enable AddressSanitizer/UBSan" OFF)
 option(PIZI_TSAN "Enable ThreadSanitizer" OFF)
 option(PIZI_MIMALLOC "Use mimalloc as the process allocator" OFF)
-option(PIZI_MIMALLOC_SELECTIVE "Use mimalloc only for independent-chunk decompression buffers" OFF)
+option(PIZI_MIMALLOC_SELECTIVE "Use mimalloc only for independent-chunk decompression buffers" ON)
 option(PIZI_PIE "Build a position-independent executable" ON)
 
 set(PIZI_PGO "OFF" CACHE STRING "Profile-guided optimization: OFF, generate, or use")
@@ -84,6 +84,11 @@ set(WITH_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(ZLIB_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
 set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
 set(ZLIBNG_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+if(PIZI_NATIVE)
+  # Let zlib-ng use -march=native/-mcpu=native and compile out its runtime CPU
+  # dispatch, matching pizi's own PIZI_NATIVE build.
+  set(WITH_NATIVE_INSTRUCTIONS ON CACHE BOOL "" FORCE)
+endif()
 FetchContent_Declare(zlibng
   GIT_REPOSITORY https://github.com/zlib-ng/zlib-ng.git
   GIT_TAG 12731092979c6d07f42da27da673a9f6c7b13586)
@@ -120,6 +125,7 @@ add_executable(pizi
   src/main.cpp
   src/common.cpp
   src/compress.cpp
+  src/cpu_topology.cpp
   src/decompress.cpp
   src/zip_write.cpp
   src/zip_read.cpp)
@@ -184,7 +190,7 @@ endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(pizi PRIVATE -Wall -Wextra -Wpedantic -fstack-protector-strong -Wformat -Wformat-security)
   target_compile_definitions(pizi PRIVATE _GLIBCXX_ASSERTIONS)
-  if(UNIX AND NOT APPLE)
+  if(UNIX AND NOT APPLE AND NOT WIN32 AND NOT CYGWIN AND NOT MSYS AND NOT MINGW)
     include(CheckCXXCompilerFlag)
     check_cxx_compiler_flag("-fstack-clash-protection" PIZI_HAS_STACK_CLASH_PROTECTION)
     if(PIZI_HAS_STACK_CLASH_PROTECTION)
@@ -264,8 +270,12 @@ else()
   message(STATUS "pizi: ISA-L disabled by PIZI_WITH_ISAL=OFF")
 endif()
 
-if(PIZI_MIMALLOC AND PIZI_MIMALLOC_SELECTIVE)
-  message(FATAL_ERROR "PIZI_MIMALLOC and PIZI_MIMALLOC_SELECTIVE are mutually exclusive")
+if(PIZI_MIMALLOC)
+  if(PIZI_MIMALLOC_SELECTIVE)
+    message(STATUS "pizi: PIZI_MIMALLOC=ON replaces selective mimalloc")
+  endif()
+  # Global override is only meaningful on its own; selective is the default.
+  set(PIZI_MIMALLOC_SELECTIVE OFF CACHE BOOL "" FORCE)
 endif()
 
 if(PIZI_MIMALLOC OR PIZI_MIMALLOC_SELECTIVE)
@@ -274,6 +284,11 @@ if(PIZI_MIMALLOC OR PIZI_MIMALLOC_SELECTIVE)
   set(MI_BUILD_OBJECT OFF CACHE BOOL "" FORCE)
   set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(MI_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+  if(PIZI_NATIVE)
+    # mimalloc's own architecture preset would downgrade the global
+    # -march=native flags (for example to -march=haswell on x86-64).
+    set(MI_OPT_ARCH "OFF" CACHE STRING "" FORCE)
+  endif()
   if(PIZI_MIMALLOC_SELECTIVE)
     set(MI_OVERRIDE OFF CACHE BOOL "" FORCE)
     set(MI_OVERRIDE_CXX OFF CACHE BOOL "" FORCE)

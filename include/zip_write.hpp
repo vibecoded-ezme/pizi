@@ -23,7 +23,7 @@ struct WriteOptions
 {
     int level{ 6 };
     size_t threads{ 0 };
-    size_t chunkSize{ 1U << 20 };
+    size_t chunkSize{ 512U << 10 };
     Method method{ Method::Auto };
     bool force{ false };
     bool verbose{ false };
@@ -59,6 +59,7 @@ private:
         int64_t mtime{ 0 };
         bool zip64{ false };
         bool independent{ false };
+        uint64_t chunkSize{ 0 };
         std::vector<uint64_t> chunkOffsets;
     };
 
@@ -76,6 +77,7 @@ private:
         uint64_t compressedSize{ 0 };
         uint64_t uncompressedSize{ 0 };
         uint32_t crc{ 0 };
+        uint64_t chunkSize{ 0 };
         std::vector<uint64_t> chunkOffsets;
         bool ready{ false };
     };

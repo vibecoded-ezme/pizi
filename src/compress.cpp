@@ -15,6 +15,7 @@
 #include <zlib.h>
 
 #include "common.hpp"
+#include "cpu_topology.hpp"
 
 namespace pizi
 {
@@ -25,7 +26,7 @@ constexpr size_t MAX_THREADS = 64;
 size_t
 clamp_threads(size_t threads)
 {
-    const size_t hardware = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t hardware = std::max<size_t>(1, cpu_topology().logical);
     const size_t requested = threads == 0 ? hardware : threads;
     return std::min(MAX_THREADS, std::max<size_t>(1, requested));
 }

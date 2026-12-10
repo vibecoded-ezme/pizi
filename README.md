@@ -71,15 +71,20 @@ Options:
 
 ```text
 -0 .. -9       Compression level (0 = store, 1..9 = deflate)
--p N           Worker threads (0 = all cores, default)
--b N           Chunk size in KiB for parallel DEFLATE (default 1024)
+-p N           Worker threads (0 = auto, default)
+-b N           Chunk size in KiB for parallel DEFLATE (default 512)
 -m METHOD      Compression method: store, deflate, auto (default auto)
 -C DIR         Extraction directory (default .)
 -f             Overwrite existing files
 -v             Verbose output
+--cpus         Print detected CPU topology and exit
 -h, --help     Help
 -V, --version  Version
 ```
+
+`-p 0` uses every available logical CPU (capped at 64) for compression and
+decompression alike.  `pizi --cpus` shows what was detected; an explicit
+`-p N` always uses exactly `N` workers.
 
 Independent chunks are always used; `-i` is accepted as a no-op for
 compatibility. `pizi x archive.zip path...` extracts only the matching entry or
@@ -112,16 +117,22 @@ non-seekable stream writers (data descriptors), and forced ZIP64 entries.
 
 ## Performance summary
 
-On Silesia (`silesia.tar`, 202 MiB, Ryzen 5 5600, 12 threads):
+On Silesia (`silesia.tar`, 202 MiB, Ryzen 5 5600, 6 cores / 12 threads),
+with the default independent-chunk archive:
 
 | Workload | Throughput | Ratio | Peak RSS |
 | --- | ---: | ---: | ---: |
-| compression, level 6 | 548 MB/s | 3.068× | 77 MiB |
-| decompression | 2.67 GB/s | — | 46 MiB |
+| compression, level 6, 12 threads | 658 MB/s | 3.060× | 38 MiB |
+| decompression, auto (12 threads) | 5.8 GB/s | — | 32 MiB |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for full tables, scaling, the
-4× corpus, and comparisons with 7-Zip, Info-ZIP, and pbgz (which uses
-rapidgzip for decompression).
+Independent decode peaks at ten threads on this machine (6.1 GB/s); twelve
+threads is about 7% lower because the pipeline's working set leaves little L3
+headroom for SMT siblings. An explicit `-p 10` is slightly faster than the
+default.
+
+See [docs/benchmarks.md](docs/benchmarks.md) for full tables, thread scaling,
+and comparisons with 7-Zip, Info-ZIP, and pbgz (which uses rapidgzip for
+decompression).
 
 ## Limitations
 

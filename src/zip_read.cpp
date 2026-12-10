@@ -1,4 +1,5 @@
 #include "zip_read.hpp"
+#include "cpu_topology.hpp"
 #include "decompress.hpp"
 
 #include <algorithm>
@@ -526,11 +527,23 @@ decode_entry(const ZipEntry& entry,
     stream.chunkSize = entry.chunkSize;
     stream.chunkOffsets = entry.chunkOffsets;
 
-    const bool parallel = options.threads >= 4
-        && entry.compressedSize >= (4U << 20)
+    // `-p 0` uses every available logical CPU, for every command.
+    const size_t decodeThreads = options.threads;
+
+    const bool largeEntry = entry.compressedSize >= (4U << 20)
         && entry.uncompressedSize >= (4U << 20);
-    if (parallel) {
-        if (!decompress_independent(stream, output, testOnly, options.threads)) {
+    // The bounded pipeline beats every serial engine even with a single
+    // worker, and unlike the one-shot decoder it never buffers the whole
+    // entry, so it is used at any thread count.
+    const bool pipeline = largeEntry && entry.independent;
+    const bool rapidgzip = largeEntry && (decodeThreads >= 4);
+
+    bool decoded = false;
+    if (pipeline) {
+        decoded = decompress_independent(stream, output, testOnly, decodeThreads);
+    }
+    if (!decoded) {
+        if (rapidgzip) {
             if (testOnly) {
                 const int nullFd = open_null_fd();
                 if (nullFd < 0) {
@@ -551,9 +564,9 @@ decode_entry(const ZipEntry& entry,
                 }
                 decompress_rapidgzip(stream, fd, options.threads, options.chunkSize);
             }
+        } else if (!decompress_libdeflate(archive, stream, output, testOnly)) {
+            decompress_zlib(archive, stream, output, testOnly);
         }
-    } else if (!decompress_libdeflate(archive, stream, output, testOnly)) {
-        decompress_zlib(archive, stream, output, testOnly);
     }
 }
 
@@ -1168,7 +1181,7 @@ ZipReader::extract(const std::vector<std::string>& filters,
     const size_t threads = std::min<size_t>(
         64,
         options.threads == 0
-            ? std::max<size_t>(1, std::thread::hardware_concurrency())
+            ? std::max<size_t>(1, cpu_topology().logical)
             : options.threads);
     ReadOptions effective = options;
     effective.threads = threads;

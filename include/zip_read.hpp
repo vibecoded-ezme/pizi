@@ -17,7 +17,7 @@ namespace pizi
 struct ReadOptions
 {
     size_t threads{ 0 };
-    size_t chunkSize{ 1U << 20 };
+    size_t chunkSize{ 512U << 10 };
     bool force{ false };
     bool verbose{ false };
 };

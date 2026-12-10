@@ -102,31 +102,68 @@ Windows). No temporary file or full-entry copy is needed.
 For each DEFLATE entry:
 
 1. If the entry carries a valid independent-chunk table, use the
-   bounded-memory libdeflate pipeline.
+   bounded-memory libdeflate pipeline. It is used at every worker count: even
+   a single worker decodes faster than the serial engines and never buffers
+   the whole entry.
 2. Otherwise, if the entry is small (≤ 256 MiB compressed and uncompressed),
-   decode it in one libdeflate call. This is also the fastest choice for one or
-   two threads.
+   decode it in one libdeflate call. The limit bounds peak memory at roughly
+   `uncompressed + compressed`; above it the streaming decoder is used
+   instead. If the allocation fails, extraction falls back to streaming.
 3. Otherwise, parse the central directory, locate the raw stream, and pass it
    to `rapidgzip::ParallelGzipReader` through `GzipWrapperReader`.
 4. Verify uncompressed size and CRC32. Rapidgzip also verifies the synthetic
    gzip footer; `pizi` recomputes CRC32 over decoded chunks as a second check.
 
 The independent pipeline uses a fixed window of chunks (`2 × threads + 2`), so
-peak memory is bounded by the window rather than the whole entry. A 4× Silesia
-archive (809 MiB) decodes with about 49 MiB RSS.
+peak memory is bounded by the window rather than the whole entry. A 512 MiB
+entry decodes with 15 MiB RSS at one worker and about 41 MiB at the default
+thread count.
 
 ## Thread management
 
-- `-p 0` (default) uses all hardware threads.
+- `-p 0` (default) uses every available logical CPU, capped at 64, for
+  compression and decompression alike.
+  <!--- Per-machine tuning of the independent
+  decode count may come later; the core split and the shared-cache size are
+  already detected and reported by `--cpus`.
+- An explicit `-p N` bypasses the automatic choice and uses exactly `N` workers.
+ --->
+- `pizi --cpus` prints the detected topology and the automatic thread count.
 - Compression processes one entry at a time with the requested number of
   threads, except for groups of small files: when there are at least two files
   up to 8 MiB each and at most 512 MiB total, files are compressed concurrently
   into temporary files and then written in input order.
-- Extraction uses all threads for one large entry. When there are many small
-  entries and at least four threads, entries are extracted concurrently with a
-  per-entry thread budget so the total does not exceed `-p`.
+- Extraction uses the requested thread count for one large entry. When
+  there are many small entries and at least four threads, entries are
+  extracted concurrently with a per-entry thread budget so the total does not
+  exceed `-p`.
 - No thread pool is shared between compression and extraction; each phase is
   single-purpose.
+
+<!---
+## CPU topology detection
+
+The automatic count is based on the CPUs this process is allowed to run on:
+
+- Linux reads `sched_getaffinity`, groups logical CPUs by
+  `topology/thread_siblings_list` (falling back to `topology/core_id` and
+  `topology/physical_package_id`), and identifies performance cores through
+  the Intel hybrid PMU files (`/sys/devices/cpu_core/cpus`,
+  `/sys/devices/cpu_atom/cpus`, or their `/sys/bus/event_source/devices/`
+  equivalents), then `cpu_capacity`, then a `cpufreq/cpuinfo_max_freq` spread.
+  The last two cover ARM big.LITTLE and x86 hybrid systems on older kernels.
+- Windows enumerates physical cores with
+  `GetLogicalProcessorInformationEx(RelationProcessorCore)` and uses
+  `EfficiencyClass`: the highest class is the performance group.
+- macOS uses `hw.physicalcpu`, plus `hw.perflevel0.physicalcpu` and
+  `hw.perflevel1.physicalcpu` on Apple Silicon.
+
+When detection is unavailable, every logical CPU is treated as a physical
+core, so the automatic count falls back to the previous behaviour instead of
+under-using the machine.  Thread placement is left to the OS scheduler; `pizi`
+only chooses the count.
+--->
+
 
 ## Performance notes
 
@@ -138,8 +175,19 @@ archive (809 MiB) decodes with about 49 MiB RSS.
   archive handle is opened per extraction worker instead of per entry.
 - rapidgzip decoder clones share the archive descriptor on POSIX, where reads
   use `pread`; Windows keeps one handle per clone because it uses seek+read.
+- The default chunk size is 512 KiB. Decoding is fastest there for every
+  thread count, and the compression ratio is only about 0.3% below 1 MiB.
+  Chunks above 1 MiB fall out of the shared cache and lose 10-40% on the
+  independent decode path.
+- The chunk table is stored in a single ZIP extra field, whose length is a
+  16-bit value and whose per-chunk offset is 4 bytes (8 for archives above
+  4 GiB). The writer therefore grows the chunk size for entries that would
+  need more than about 16k chunks, instead of dropping the table and silently
+  losing parallel decoding.
 - Chunk buffers are swapped between the pipeline and the caller and kept alive
-  across chunks, so the steady state does not allocate per chunk.
+  across chunks, so the steady state does not allocate per chunk.  They also
+  keep their size between chunks: resizing an already correctly sized buffer
+  would value-initialise it, zeroing every decompressed byte a second time.
 - DOS timestamps are memoized (bounded cache) to avoid repeated `mktime` calls
   on archives with many entries.
 
@@ -187,9 +235,11 @@ archive (809 MiB) decodes with about 49 MiB RSS.
 rapidgzip's parallel decoder and pizi's chunk pipeline allocate many small
 objects. musl's allocator can become a bottleneck at high thread counts.
 
-- `-DPIZI_MIMALLOC=ON` links mimalloc with a global `malloc`/`new` override.
-- `-DPIZI_MIMALLOC_SELECTIVE=ON` links mimalloc without global override and
-  uses it only for independent-chunk decompression buffers. Generic ZIP paths
-  keep the platform allocator.
+- `-DPIZI_MIMALLOC=ON` links mimalloc with a global `malloc`/`new` override. It
+  replaces selective mode when both are enabled.
+- `-DPIZI_MIMALLOC_SELECTIVE=ON` (the default) links mimalloc without global
+  override and uses it only for independent-chunk decompression buffers. Generic
+  ZIP paths keep the platform allocator.
 
-Both are off by default.
+Selective mode is the default. Global mode is opt-in, and selective mode can be
+disabled with `-DPIZI_MIMALLOC_SELECTIVE=OFF` for a dependency-free build.
