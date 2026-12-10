@@ -50,7 +50,7 @@ decision does not require a second archive pass for compressible data.
 `pizi` only produces independent chunks, following the useful part of pigz
 `-i`:
 
-1. The input is split into `-b`-sized chunks (default 1 MiB).
+1. The input is split into `-b`-sized chunks (default 512 KiB).
 2. Each chunk is compressed with a fresh zlib-ng raw deflate state.
 3. Every chunk except the last ends with a byte-aligned empty stored block
    (`Z_SYNC_FLUSH`); the last ends with `Z_FINISH`.
