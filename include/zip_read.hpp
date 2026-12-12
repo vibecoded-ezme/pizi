@@ -86,6 +86,11 @@ private:
     void parse_central_directory(FILE* file, uint64_t offset, uint64_t size, uint64_t count);
     void parse_local_header(FILE* file, ZipEntry& entry);
 
+    // Reject archives whose entries share local-header or compressed-data
+    // bytes.  Overlapping entries are how non-recursive ZIP bombs multiply
+    // their output without a corresponding amount of input.
+    void validate_entry_layout() const;
+
     void extract_one(const ZipEntry& entry,
                      FILE* archive,
                      const fs::path& destination,

@@ -228,6 +228,10 @@ only chooses the count.
   stay inside the archive and before the central directory, and the central
   directory may not overlap the end record. Missing ZIP64 extra fields are
   rejected rather than treated as 4 GiB values.
+- Entry spans, from local header through compressed data, must be disjoint.
+  Entries that quote or reuse another entry's header or data are rejected as
+  non-recursive ZIP bombs, because they make the same bytes count toward
+  multiple outputs.
 - Independent-chunk metadata is validated while parsing: offsets must be
   strictly increasing and inside the compressed data, otherwise the metadata is
   ignored and the ordinary decoder is used.

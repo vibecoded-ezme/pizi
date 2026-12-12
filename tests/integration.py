@@ -8,11 +8,13 @@ import hashlib
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 PIZI = str(Path(sys.argv[1] if len(sys.argv) > 1 else "build/pizi").resolve())
@@ -320,6 +322,51 @@ def test_zip_bomb(base):
           f"zip bomb: compressible archive accepted ({result.stderr.strip()})")
 
 
+def test_overlapping_entries(base):
+    # A tiny quoted-overlap archive: entry 1's local header and data live
+    # inside entry 0's stored data.  Both central-directory entries therefore
+    # cover the same bytes, which is how non-recursive ZIP bombs multiply
+    # their output.
+    name0, name1 = b"0", b"1"
+    data1 = b"A" * 4096
+
+    def local_header(name, data):
+        return struct.pack("<IHHHHHIIIHH", 0x04034b50, 20, 0, 0, 0, 0,
+                           zlib.crc32(data), len(data), len(data),
+                           len(name), 0) + name
+
+    def central(name, data, offset):
+        return struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, 20, 20, 0, 0,
+                           0, 0, zlib.crc32(data), len(data), len(data),
+                           len(name), 0, 0, 0, 0, 0, offset) + name
+
+    lfh1 = local_header(name1, data1)
+    entry0 = lfh1 + data1
+    lfh0 = local_header(name0, entry0)
+    blob = lfh0 + entry0
+    directory = central(name0, entry0, 0) + central(name1, data1, len(lfh0))
+    eocd = struct.pack("<IHHHHIIH", 0x06054b50, 0, 0, 2, 2,
+                       len(directory), len(blob), 0)
+    archive = base / "overlap.zip"
+    archive.write_bytes(blob + directory + eocd)
+
+    result = run(["l", str(archive)])
+    check(result.returncode == 0 and "0" in result.stdout
+          and "1" in result.stdout,
+          "overlap: listing still works")
+
+    result = run(["t", str(archive)])
+    check(result.returncode != 0 and "overlapping" in result.stderr
+          and "ZIP bomb" in result.stderr,
+          "overlap: test rejects overlapping entries")
+
+    out = base / "overlap-out"
+    result = run(["x", "-C", str(out), str(archive)])
+    check(result.returncode != 0 and "overlapping" in result.stderr,
+          "overlap: extraction rejects overlapping entries")
+    check(not out.exists(), "overlap: destination not created")
+
+
 def test_central_directory_validation(base):
     archive = base / "cd-offset.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
@@ -556,6 +603,7 @@ def main():
         test_timestamps(base)
         test_permissions(base)
         test_zip_bomb(base)
+        test_overlapping_entries(base)
         test_central_directory_validation(base)
         test_symlink_target_not_followed(base)
         test_directory_creation_failure(base)

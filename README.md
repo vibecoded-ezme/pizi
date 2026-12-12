@@ -19,6 +19,8 @@ The project is intentionally split into independent layers:
 - ZIP64 for large entries, large archives, and more than 65,535 entries.
 - Data descriptors for streamed DEFLATE entries.
 - CRC32 validation on extraction and `t`.
+- Rejection of overlapping ZIP entries, including quoted-header non-recursive
+  ZIP bombs, while still allowing `l` to inspect the archive.
 - UTF-8 filenames (general-purpose bit 11).
 - Unix permissions, DOS timestamps, and extended UTC timestamps where the
   platform provides them.

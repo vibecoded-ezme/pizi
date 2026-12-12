@@ -20,7 +20,7 @@ Tools and backends:
 
 | Tool | Version | Compression | Decompression |
 | --- | --- | --- | --- |
-| `pizi` | 0.3.3 | zlib-ng 2.3.3 (chunked), libdeflate 1.27 (single chunk) | libdeflate 1.27 (chunked/one-shot), rapidgzip 0.16.2 + zlib-ng 2.3.3 + ISA-L 2.32.1 (fallback) |
+| `pizi` | 0.3.4 | zlib-ng 2.3.3 (chunked), libdeflate 1.27 (single chunk) | libdeflate 1.27 (chunked/one-shot), rapidgzip 0.16.2 + zlib-ng 2.3.3 + ISA-L 2.32.1 (fallback) |
 | Info-ZIP `zip` / `unzip` | 3.0 / 6.00 | zlib 1.4 | zlib 1.4 |
 | libarchive `bsdtar` | 3.8.11 | zlib 1.4 | zlib 1.4 |
 | 7-Zip | 26.06 | DEFLATE | DEFLATE |

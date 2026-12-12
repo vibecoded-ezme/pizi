@@ -1010,6 +1010,45 @@ ZipReader::parse_local_header(FILE* file, ZipEntry& entry)
     entry.dataOffset = dataOffset;
 }
 
+void
+ZipReader::validate_entry_layout() const
+{
+    struct Span
+    {
+        uint64_t begin{ 0 };
+        uint64_t end{ 0 };
+        const std::string* name{ nullptr };
+    };
+
+    std::vector<Span> spans;
+    spans.reserve(m_entries.size());
+    for (const auto& entry : m_entries) {
+        // Directories carry no file data, and some archives omit their local
+        // headers.  They cannot amplify output, so leave them out.
+        if (entry.isDirectory) {
+            continue;
+        }
+        Span span;
+        if (add_overflow_u64(entry.localHeaderOffset, m_baseOffset, span.begin)
+            || add_overflow_u64(entry.dataOffset, entry.compressedSize, span.end)) {
+            throw std::runtime_error("invalid ZIP entry bounds: " + entry.name);
+        }
+        span.name = &entry.name;
+        spans.push_back(span);
+    }
+
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+        return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
+    });
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].begin < spans[i - 1].end) {
+            throw std::runtime_error(
+                "overlapping ZIP entries (possible ZIP bomb): "
+                + *spans[i - 1].name + " and " + *spans[i].name);
+        }
+    }
+}
+
 bool
 ZipReader::matches(const ZipEntry& entry, const std::vector<std::string>& filters)
 {
@@ -1309,6 +1348,9 @@ ZipReader::extract(const std::vector<std::string>& filters,
                    const ReadOptions& options,
                    bool testOnly)
 {
+    // Check this before creating the destination directory or any files.
+    validate_entry_layout();
+
     ExtractCache cache;
 #if defined(_WIN32)
     if (!testOnly) {

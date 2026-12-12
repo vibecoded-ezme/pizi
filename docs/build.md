@@ -112,8 +112,9 @@ The integration test covers round trips, STORE/DEFLATE, independent chunks,
 automatic method selection, ZIP64 extra fields, data descriptors, foreign
 archives, CRC corruption, path traversal and symlink-parent rejection, filters,
 timestamps, permissions (including setuid stripping), empty archives, ZIP bomb
-rejection, central-directory validation, and directory-creation failures. It
-also checks `unzip -t` and `7z t` when those tools are installed.
+and overlapping-entry rejection, central-directory validation, and
+directory-creation failures. It also checks `unzip -t` and `7z t` when those
+tools are installed.
 
 ## Windows cross-builds
 
